@@ -1,0 +1,296 @@
+html,
+body {
+	margin: 0;
+	width: 100%;
+	height: 100%;
+	overflow: hidden;
+	background: transparent;
+}
+
+body {
+	font-family: var(--tw-font);
+}
+
+.anchor-tv-root {
+	background: transparent;
+	pointer-events: auto;
+}
+
+.anchor-tv-root .gm-bili-window,
+.anchor-tv-root .gm-bili-window.is-wide,
+.anchor-tv-root .gm-bili-window.is-extra-wide,
+.anchor-tv-root .gm-bili-window.is-max-wide,
+.anchor-tv-root .gm-bili-window.is-screen-wide {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 100vw !important;
+	padding-top: calc(18 * var(--tw-u));
+	filter: none;
+}
+
+.anchor-tv-root .gm-bili-window.is-mini {
+	top: 0;
+	left: 0;
+	width: 55px !important;
+	padding-top: 0;
+	filter: none;
+}
+
+.anchor-tv-root .gm-bili-window.is-mini .gm-bili-mini-logo {
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	transform: none;
+}
+
+.anchor-tv-root .gm-bili-window.is-electron.is-tv-fullscreen {
+	width: 100vw !important;
+	height: 100vh;
+	padding-top: 0;
+}
+
+.anchor-tv-root .gm-bili-window.is-electron .gm-bili-tv {
+	width: 100%;
+	box-shadow: none;
+}
+
+.anchor-tv-root .gm-bili-title {
+	left: calc(8 * var(--tw-u));
+	max-width: calc(100% - 52 * var(--tw-u));
+}
+
+.anchor-tv-settings-button {
+	position: absolute;
+	top: calc(7 * var(--tw-u));
+	right: calc(7 * var(--tw-u));
+	z-index: 25;
+	display: grid;
+	place-items: center;
+	width: calc(30 * var(--tw-u));
+	height: calc(30 * var(--tw-u));
+	border: 1px solid rgba(190, 215, 228, 0.18);
+	border-radius: calc(8 * var(--tw-u));
+	background: rgba(4, 10, 16, 0.66);
+	color: rgba(238, 246, 248, 0.9);
+	box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+	cursor: pointer;
+	-webkit-backdrop-filter: blur(8px);
+	backdrop-filter: blur(8px);
+	pointer-events: auto;
+	-webkit-app-region: no-drag;
+	opacity: 0;
+	visibility: hidden;
+	pointer-events: none;
+	transform: translateY(calc(-4 * var(--tw-u)));
+	transition:
+		opacity var(--tw-fast) var(--tw-ease),
+		transform var(--tw-med) var(--tw-ease),
+		visibility 0s linear var(--tw-med);
+}
+
+.anchor-tv-root .gm-bili-tv:hover .anchor-tv-settings-button,
+.anchor-tv-settings-button[aria-expanded='true'] {
+	opacity: 1;
+	visibility: visible;
+	pointer-events: auto;
+	transform: translateY(0);
+	transition-delay: 0s;
+}
+
+.anchor-tv-picker-button:hover,
+.anchor-tv-picker-button[aria-expanded='true'],
+.anchor-tv-settings-button:hover,
+.anchor-tv-settings-button[aria-expanded='true'] {
+	color: var(--tw-aqua);
+	background: rgba(12, 31, 39, 0.9);
+}
+
+.anchor-tv-picker-button[aria-expanded='true'] {
+	background: rgba(255, 255, 255, 0.11);
+	color: #fff;
+}
+
+.anchor-tv-picker-button .tw-ico {
+	width: calc(16 * var(--tw-u));
+	height: calc(16 * var(--tw-u));
+	stroke-width: 1.8;
+}
+
+.anchor-tv-settings-button .tw-ico {
+	width: calc(17 * var(--tw-u));
+	height: calc(17 * var(--tw-u));
+}
+
+.anchor-tv-video-list,
+.anchor-tv-settings {
+	position: absolute;
+	width: min(calc(330 * var(--tw-u)), calc(100vw - 28px));
+	max-height: min(52vh, calc(360 * var(--tw-u)));
+	padding: calc(7 * var(--tw-u));
+	overflow: auto;
+	border: 1px solid var(--tw-line-2);
+	border-radius: calc(10 * var(--tw-u));
+	background: rgba(4, 17, 26, 0.98);
+	box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
+	overscroll-behavior: contain;
+	scrollbar-width: none;
+}
+
+.anchor-tv-video-list {
+	right: calc(7 * var(--tw-u));
+	bottom: calc(46 * var(--tw-u));
+	z-index: 40;
+}
+
+.anchor-tv-video-list::-webkit-scrollbar,
+.anchor-tv-settings::-webkit-scrollbar {
+	display: none;
+}
+
+.anchor-tv-video-list-item {
+	display: grid;
+	grid-template-columns: calc(26 * var(--tw-u)) minmax(0, 1fr);
+	align-items: center;
+	gap: calc(7 * var(--tw-u));
+	width: 100%;
+	padding: calc(7 * var(--tw-u)) calc(8 * var(--tw-u));
+	border-radius: calc(7 * var(--tw-u));
+	color: var(--tw-ink-2);
+	font-size: var(--tw-fs-xs);
+	text-align: left;
+	cursor: pointer;
+}
+
+.anchor-tv-video-list-item:hover,
+.anchor-tv-video-list-item:focus-visible {
+	color: var(--tw-ink);
+	background: var(--tw-fill);
+}
+
+.anchor-tv-video-list-item.is-current {
+	color: var(--tw-aqua);
+	background: rgba(var(--tw-aqua-rgb), 0.1);
+}
+
+.anchor-tv-video-list-index {
+	color: var(--tw-ink-3);
+	font-family: var(--tw-mono);
+}
+
+.anchor-tv-video-list-title {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.anchor-tv-settings {
+	top: calc(43 * var(--tw-u));
+	right: calc(7 * var(--tw-u));
+	z-index: 40;
+}
+
+.anchor-tv-video-list[hidden],
+.anchor-tv-settings[hidden] {
+	display: none;
+}
+
+.anchor-tv-settings h2,
+.anchor-tv-settings p {
+	margin: 0;
+}
+
+.anchor-tv-settings h2 {
+	padding: calc(5 * var(--tw-u)) calc(8 * var(--tw-u)) calc(9 * var(--tw-u));
+	color: var(--tw-ink);
+	font-size: var(--tw-fs-sm);
+	font-weight: 600;
+}
+
+.anchor-tv-settings-note {
+	padding: 0 calc(8 * var(--tw-u)) calc(9 * var(--tw-u));
+	color: var(--tw-ink-3);
+	font-size: var(--tw-fs-xs);
+	line-height: 1.5;
+}
+
+.anchor-tv-adapter-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: center;
+	gap: calc(10 * var(--tw-u));
+	padding: calc(9 * var(--tw-u)) calc(8 * var(--tw-u));
+	border-top: 1px solid var(--tw-line);
+}
+
+.anchor-tv-adapter-name {
+	color: var(--tw-ink-2);
+	font-size: var(--tw-fs-xs);
+}
+
+.anchor-tv-adapter-status {
+	display: block;
+	margin-top: 3px;
+	color: var(--tw-ink-3);
+	font-size: calc(9.5 * var(--tw-u));
+}
+
+.anchor-tv-adapter-row input {
+	width: 17px;
+	height: 17px;
+	accent-color: var(--tw-aqua);
+}
+
+.anchor-tv-window.is-mini .anchor-tv-settings-button,
+.anchor-tv-window.is-mini .anchor-tv-settings,
+.anchor-tv-window.is-mini .anchor-tv-video-list {
+	display: none;
+}
+
+.anchor-tv-drag-region {
+	position: absolute;
+	top: 0;
+	right: 0;
+	left: 0;
+	z-index: 18;
+	height: 9%;
+	cursor: default;
+	-webkit-app-region: drag;
+	user-select: none;
+}
+
+.anchor-tv-resize-handle {
+	position: absolute;
+	top: 9%;
+	bottom: 0;
+	z-index: 35;
+	width: 8px;
+	cursor: ew-resize;
+	touch-action: none;
+	-webkit-app-region: no-drag;
+}
+
+.anchor-tv-resize-handle.is-left {
+	left: 0;
+}
+
+.anchor-tv-resize-handle.is-right {
+	right: 0;
+}
+
+.anchor-tv-window.is-mini .anchor-tv-drag-region,
+.anchor-tv-window.is-mini .anchor-tv-resize-handle,
+.anchor-tv-window.is-tv-fullscreen .anchor-tv-drag-region,
+.anchor-tv-window.is-tv-fullscreen .anchor-tv-resize-handle {
+	display: none;
+}
+
+.anchor-tv-root .gm-bili-window.is-mini .gm-bili-mini-logo {
+	cursor: grab;
+	-webkit-app-region: no-drag;
+	touch-action: none;
+}
+
+.anchor-tv-root .gm-bili-window.is-mini.is-logo-dragging .gm-bili-mini-logo {
+	cursor: grabbing;
+}

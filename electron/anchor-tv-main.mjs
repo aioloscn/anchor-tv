@@ -1,0 +1,1133 @@
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron';
+import { existsSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer as createViteServer, preview } from 'vite';
+import { AnchorTvAdapterHost } from './anchor-tv-adapter-host.mjs';
+import { AnchorTvSnapshotServer } from './anchor-tv-snapshot-server.mjs';
+
+const electronRoot = dirname( fileURLToPath( import.meta.url ) );
+const projectRoot = resolve( electronRoot, '..' );
+const tvPreload = join( electronRoot, 'anchor-tv-preload.cjs' );
+const bilibiliPreload = join( electronRoot, 'bilibili-preload.cjs' );
+const adapterRoot = join( electronRoot, 'anchor-tv-adapters' );
+const trayIconPath = join( electronRoot, 'assets', 'anchor-tv-tray.png' );
+const appIconPath = join( electronRoot, 'assets', 'anchor-tv.ico' );
+const BILIBILI_PARTITION = 'persist:tidewater-bilibili';
+const TV_UI_PORT = Number( process.env.ANCHOR_TV_RENDERER_PORT ) || 5192;
+const TV_API_PORT = Number( process.env.ANCHOR_TV_API_PORT ) || 5193;
+const MINI_SIZE = 55;
+const WIDTH_RATIOS = [ 0.34, 0.44, 0.56, 0.72, 0.9 ];
+const production = app.isPackaged || process.argv.includes( '--production' );
+const smokeTest = process.argv.includes( '--smoke-test' );
+const smokeScreenshot = smokeTest && process.argv.includes( '--smoke-screenshot' );
+const createShortcutRequested = process.argv.includes( '--create-desktop-shortcut' );
+app.setName( 'Anchor TV' );
+app.setPath( 'userData', process.env.ANCHOR_TV_USER_DATA?.trim()
+	|| join( app.getPath( 'appData' ), 'AnchorTV' ) );
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+
+let mainWindow = null;
+let loginWindow = null;
+let rendererServer = null;
+let snapshotServer = null;
+let adapterHost = null;
+let tray = null;
+let trayMenu = null;
+let shutdownPromise = null;
+let bilibiliGuest = null;
+let isQuitting = false;
+let bilibiliTvFullscreen = false;
+let qualityGeneration = 0;
+let qualityQueue = Promise.resolve();
+let displayState = Object.freeze( { hidden: false, mini: true, fullscreen: false, widthTier: 2 } );
+let preFullscreenBounds = null;
+let customWidth = null;
+let resizeState = null;
+let windowMoveState = null;
+let anchorX = null;
+let anchorY = null;
+
+app.commandLine.appendSwitch( 'autoplay-policy', 'no-user-gesture-required' );
+app.commandLine.appendSwitch( 'lang', 'zh-CN' );
+app.commandLine.appendSwitch( 'force-webrtc-ip-handling-policy', 'disable_non_proxied_udp' );
+app.commandLine.appendSwitch(
+	'host-resolver-rules',
+	'MAP hw-v2-web-player-tracker.biliapi.net 0.0.0.0, MAP hw-v2-web-player-tracker.biliapi.net. 0.0.0.0',
+);
+
+function bilibiliUserAgent() {
+
+	const chromeVersion = process.versions.chrome || '143.0.0.0';
+	return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${ chromeVersion } Safari/537.36`;
+
+}
+
+function isBilibiliHost( rawUrl ) {
+
+	try {
+
+		const url = new URL( rawUrl );
+		return url.protocol === 'https:' && ( url.hostname === 'bilibili.com' || url.hostname.endsWith( '.bilibili.com' ) );
+
+	} catch {
+
+		return false;
+
+	}
+
+}
+
+function isAllowedBilibiliVideo( rawUrl ) {
+
+	if ( rawUrl === '' || rawUrl === 'about:blank' ) return true;
+	try {
+
+		const url = new URL( rawUrl );
+		return url.protocol === 'https:'
+			&& ( url.hostname === 'www.bilibili.com' || url.hostname === 'bilibili.com' )
+			&& ( url.pathname.startsWith( '/video/' ) || url.pathname === '/blackboard/help.html' );
+
+	} catch {
+
+		return false;
+
+	}
+
+}
+
+function configureBilibiliSession() {
+
+	const biliSession = session.fromPartition( BILIBILI_PARTITION );
+	biliSession.setUserAgent( bilibiliUserAgent(), 'zh-CN,zh;q=0.9,en;q=0.7' );
+	biliSession.setWebRTCIPHandlingPolicy?.( 'disable_non_proxied_udp' );
+	biliSession.webRequest.onBeforeRequest( { urls: [ '<all_urls>' ] }, ( details, callback ) => {
+
+		let host = '';
+		try {
+
+			host = new URL( details.url ).hostname.replace( /\.$/, '' );
+
+		} catch {}
+		callback( { cancel: /(?:^|\.)biliapi\.net$/i.test( host ) && /web-player-tracker/i.test( host ) } );
+
+	} );
+	biliSession.setPermissionCheckHandler( () => false );
+	biliSession.setPermissionRequestHandler( ( _webContents, _permission, callback ) => callback( false ) );
+	biliSession.on( 'will-download', event => event.preventDefault() );
+	return biliSession;
+
+}
+
+async function hasBilibiliLogin() {
+
+	const cookies = await configureBilibiliSession().cookies.get( {
+		url: 'https://www.bilibili.com/',
+		name: 'SESSDATA',
+	} );
+	return cookies.some( cookie => Boolean( cookie.value ) );
+
+}
+
+async function openBilibiliLogin() {
+
+	if ( loginWindow && ! loginWindow.isDestroyed() ) {
+
+		loginWindow.show();
+		loginWindow.focus();
+		return hasBilibiliLogin();
+
+	}
+	const window = new BrowserWindow( {
+		width: 1180,
+		height: 780,
+		minWidth: 860,
+		minHeight: 620,
+		parent: mainWindow || undefined,
+		show: ! smokeTest,
+		backgroundColor: '#ffffff',
+		title: '登录哔哩哔哩',
+		webPreferences: {
+			partition: BILIBILI_PARTITION,
+			contextIsolation: true,
+			sandbox: true,
+			nodeIntegration: false,
+			spellcheck: false,
+		},
+	} );
+	loginWindow = window;
+	window.webContents.setUserAgent( bilibiliUserAgent() );
+	window.webContents.setWindowOpenHandler( ( { url } ) => {
+
+		if ( ! isBilibiliHost( url ) ) return { action: 'deny' };
+		return {
+			action: 'allow',
+			overrideBrowserWindowOptions: {
+				width: 900,
+				height: 700,
+				parent: window,
+				backgroundColor: '#ffffff',
+				webPreferences: {
+					partition: BILIBILI_PARTITION,
+					contextIsolation: true,
+					sandbox: true,
+					nodeIntegration: false,
+				},
+			},
+		};
+
+	} );
+	const closed = new Promise( resolveClosed => window.once( 'closed', resolveClosed ) );
+	await window.loadURL( 'https://passport.bilibili.com/login' );
+	await closed;
+	if ( loginWindow === window ) loginWindow = null;
+	return hasBilibiliLogin();
+
+}
+
+function installWebviewPolicy( window ) {
+
+	window.webContents.on( 'will-attach-webview', ( event, webPreferences, params ) => {
+
+		if ( ! isAllowedBilibiliVideo( params.src ) ) {
+
+			event.preventDefault();
+			return;
+
+		}
+		delete webPreferences.preloadURL;
+		webPreferences.preload = bilibiliPreload;
+		webPreferences.partition = BILIBILI_PARTITION;
+		webPreferences.nodeIntegration = false;
+		webPreferences.nodeIntegrationInSubFrames = false;
+		webPreferences.contextIsolation = true;
+		webPreferences.sandbox = true;
+		webPreferences.webSecurity = true;
+		webPreferences.allowRunningInsecureContent = false;
+
+	} );
+	window.webContents.on( 'did-attach-webview', ( _event, guest ) => {
+
+		bilibiliGuest = guest;
+		guest.setUserAgent( bilibiliUserAgent() );
+		guest.setWindowOpenHandler( () => ( { action: 'deny' } ) );
+		guest.on( 'before-input-event', ( event, input ) => {
+
+			if ( input.type === 'keyDown' && input.key === 'Escape' && bilibiliTvFullscreen ) {
+
+				event.preventDefault();
+				void window.webContents.executeJavaScript( 'window.__anchorTv?.exitTvFullscreen?.()' ).catch( () => {} );
+				return;
+
+			}
+			if ( input.type === 'keyDown' && input.control && ! input.alt && ! input.meta
+				&& String( input.key || '' ).toLowerCase() === 'h' ) {
+
+				event.preventDefault();
+				void window.webContents.executeJavaScript( 'window.__anchorTv?.toggleTvFullscreen?.()' ).catch( () => {} );
+
+			}
+
+		} );
+		const reportInvalidVideo = url => {
+
+			if ( ! window.isDestroyed() ) {
+				window.webContents.send( 'tidewater-bilibili:invalid-video', { url: String( url || '' ).slice( 0, 2048 ) } );
+			}
+
+		};
+		const guardNavigation = ( event, url ) => {
+
+			if ( isAllowedBilibiliVideo( url ) ) return;
+			event.preventDefault();
+			if ( isBilibiliHost( url ) ) reportInvalidVideo( url );
+
+		};
+		guest.on( 'will-navigate', guardNavigation );
+		guest.on( 'will-redirect', guardNavigation );
+
+	} );
+
+}
+
+async function disableBilibiliDanmaku() {
+
+	if ( ! bilibiliGuest || bilibiliGuest.isDestroyed() ) return { ok: false };
+	return bilibiliGuest.executeJavaScript( `(() => {
+		const player = window.player;
+		let apiClosed = false;
+		try {
+			player?.danmaku?.close?.();
+			apiClosed = player?.danmaku?.isOpen?.() === false;
+		} catch {}
+		const input = document.querySelector( '.bpx-player-dm-switch input' );
+		if ( input?.checked ) input.click();
+		return { ok: apiClosed || ! input || input.checked === false };
+	})()` );
+
+}
+
+async function setBilibiliMuted( muted ) {
+
+	if ( ! bilibiliGuest || bilibiliGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
+	return bilibiliGuest.executeJavaScript( `(() => {
+		const player = window.player;
+		if ( ! player || typeof player.setMuted !== 'function' ) return { ok: false, error: 'B站播放器没有可用静音接口' };
+		player.setMuted(${ Boolean( muted ) });
+		return { ok: true, muted: typeof player.getMuted === 'function' ? Boolean( player.getMuted() ) : ${ Boolean( muted ) } };
+	})()` );
+
+}
+
+async function setBilibiliVolume( volume ) {
+
+	const normalized = Math.max( 0, Math.min( 1, Number( volume ) || 0 ) );
+	if ( ! bilibiliGuest || bilibiliGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
+	return bilibiliGuest.executeJavaScript( `(() => {
+		const player = window.player;
+		if ( ! player || typeof player.setVolume !== 'function' ) return { ok: false, error: 'B站播放器没有可用音量接口' };
+		player.setVolume(${ normalized });
+		if ( ${ normalized } > 0 && typeof player.setMuted === 'function' ) player.setMuted(false);
+		return {
+			ok: true,
+			volume: typeof player.getVolume === 'function' ? Number( player.getVolume() ) : ${ normalized },
+			muted: typeof player.getMuted === 'function' ? Boolean( player.getMuted() ) : false
+		};
+	})()` );
+
+}
+
+async function applyBilibiliQuality( qn ) {
+
+	if ( ! Number.isInteger( qn ) || ! [ 0, 16, 32, 64, 80 ].includes( qn ) ) {
+		throw new Error( '不支持的 B站清晰度' );
+	}
+	if ( ! bilibiliGuest || bilibiliGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
+	return bilibiliGuest.executeJavaScript( `(async () => {
+		const requested = ${ qn };
+		const wait = milliseconds => new Promise( resolveWait => setTimeout( resolveWait, milliseconds ) );
+		const player = window.player;
+		if ( ! player ) return { ok: false, requested, error: 'B站播放器尚未就绪' };
+		const snapshot = () => {
+			let quality = null;
+			try { quality = typeof player.getQuality === 'function' ? Number( player.getQuality() ) : null; } catch {}
+			const active = document.querySelector( '.bpx-player-ctrl-quality-menu-item.bpx-state-active, .bpx-player-ctrl-quality-menu-item[aria-checked="true"]' );
+			return {
+				quality: Number.isFinite( quality ) ? quality : null,
+				activeQn: Number.isFinite( Number( active?.dataset.value ) ) ? Number( active.dataset.value ) : null,
+				height: Number( player.mediaElement?.videoHeight ) || 0,
+			};
+		};
+		const selected = state => state.quality === requested || state.activeQn === requested;
+		const initial = snapshot();
+		if ( selected( initial ) ) return { ok: true, requested, quality: initial.quality, initial, final: initial };
+		let apiRequested = false;
+		if ( typeof player.requestQuality === 'function' ) {
+			apiRequested = true;
+			try { await player.requestQuality( requested ); } catch {}
+			for ( let attempt = 0; attempt < 12; attempt ++ ) {
+				await wait( 250 );
+				const current = snapshot();
+				if ( selected( current ) ) return { ok: true, requested, quality: current.quality, initial, final: current, apiRequested };
+			}
+		}
+		const root = document.querySelector( '.bpx-player-ctrl-quality' );
+		const trigger = root?.querySelector( '.bpx-player-ctrl-quality-result' ) || root;
+		try {
+			trigger?.click();
+			await wait( 120 );
+			const item = root?.querySelector( '.bpx-player-ctrl-quality-menu-item[data-value="' + requested + '"]' );
+			if ( item && item.getAttribute( 'aria-disabled' ) !== 'true'
+				&& ! item.classList.contains( 'bpx-state-disabled' ) && ! item.disabled ) item.click();
+		} catch {}
+		for ( let attempt = 0; attempt < 20; attempt ++ ) {
+			await wait( 200 );
+			const current = snapshot();
+			if ( selected( current ) ) return { ok: true, requested, quality: current.quality, initial, final: current, apiRequested };
+		}
+		const final = snapshot();
+		return { ok: false, requested, quality: final.quality, initial, final, apiRequested, error: '播放器没有确认清晰度切换' };
+	})()` );
+
+}
+
+function setBilibiliQuality( qn ) {
+
+	const generation = ++ qualityGeneration;
+	const request = qualityQueue.then( () => generation === qualityGeneration
+		? applyBilibiliQuality( qn )
+		: { ok: false, superseded: true, error: '清晰度请求已被更新' } );
+	qualityQueue = request.catch( () => {} );
+	return request;
+
+}
+
+async function waitForRenderer( port ) {
+
+	const url = `http://127.0.0.1:${ port }/anchor-tv/index.html`;
+	for ( let attempt = 0; attempt < 100; attempt ++ ) {
+
+		try {
+
+			const response = await fetch( url, { signal: AbortSignal.timeout( 300 ) } );
+			if ( response.ok ) return url;
+
+		} catch {}
+		await new Promise( resolveWait => setTimeout( resolveWait, 100 ) );
+
+	}
+	return null;
+
+}
+
+async function ensureRenderer() {
+
+	const configured = process.env.ANCHOR_TV_RENDERER_URL?.trim();
+	if ( configured ) return configured;
+	const common = {
+		root: projectRoot,
+		configFile: join( projectRoot, 'vite.config.js' ),
+		logLevel: 'error',
+	};
+	if ( production ) {
+
+		if ( ! existsSync( join( projectRoot, 'dist', 'anchor-tv', 'index.html' ) ) ) {
+			throw new Error( 'dist/anchor-tv/index.html 不存在，请先运行 npm run build' );
+		}
+		rendererServer = await preview( {
+			...common,
+			preview: { host: '127.0.0.1', port: TV_UI_PORT, strictPort: true },
+		} );
+
+	} else {
+
+		rendererServer = await createViteServer( {
+			...common,
+			server: { host: '127.0.0.1', port: TV_UI_PORT, strictPort: true },
+		} );
+		await rendererServer.listen();
+
+	}
+	const url = await waitForRenderer( TV_UI_PORT );
+	if ( ! url ) throw new Error( `无法连接 Anchor TV renderer: http://127.0.0.1:${ TV_UI_PORT }` );
+	return url;
+
+}
+
+function currentDisplay() {
+
+	const bounds = mainWindow?.getBounds?.();
+	return screen.getDisplayNearestPoint( {
+		x: bounds ? bounds.x + Math.floor( bounds.width / 2 ) : 0,
+		y: bounds ? bounds.y + Math.floor( bounds.height / 2 ) : 0,
+	} );
+
+}
+
+function preferredPosition( display, width, height ) {
+
+	if ( anchorX === null || anchorY === null ) {
+
+		anchorX = display.workArea.x + display.workArea.width - MINI_SIZE - 18;
+		anchorY = display.workArea.y + 18;
+
+	}
+	const maxX = display.workArea.x + display.workArea.width - width;
+	const maxY = display.workArea.y + display.workArea.height - height;
+	return {
+		x: Math.max( display.workArea.x, Math.min( maxX, anchorX ) ),
+		y: Math.max( display.workArea.y, Math.min( maxY, anchorY ) ),
+	};
+
+}
+
+function applyWindowState( state, { restoringFullscreen = false } = {} ) {
+
+	if ( ! mainWindow || mainWindow.isDestroyed() ) return;
+	displayState = Object.freeze( {
+		hidden: Boolean( state?.hidden ),
+		mini: Boolean( state?.mini ),
+		fullscreen: Boolean( state?.fullscreen ),
+		widthTier: Math.max( 0, Math.min( WIDTH_RATIOS.length - 1, Number( state?.widthTier ) || 0 ) ),
+	} );
+	if ( displayState.hidden ) {
+
+		mainWindow.hide();
+		return;
+
+	}
+	const display = currentDisplay();
+	if ( displayState.fullscreen ) {
+
+		if ( ! preFullscreenBounds ) preFullscreenBounds = mainWindow.getBounds();
+		mainWindow.setBounds( display.bounds );
+		return;
+
+	}
+	if ( restoringFullscreen && preFullscreenBounds ) {
+
+		mainWindow.setBounds( preFullscreenBounds );
+		preFullscreenBounds = null;
+		return;
+
+	}
+	preFullscreenBounds = null;
+	if ( displayState.mini ) {
+
+		const current = mainWindow.getBounds();
+		anchorX = current.x;
+		anchorY = current.y;
+		mainWindow.setBounds( { x: current.x, y: current.y, width: MINI_SIZE, height: MINI_SIZE } );
+		return;
+
+	}
+	const ratioWidth = Math.max( 430, Math.round( display.workArea.width * WIDTH_RATIOS[ displayState.widthTier ] ) );
+	const width = customWidth === null
+		? ratioWidth
+		: Math.max( 320, Math.min( Math.round( display.workArea.width * 0.9 ), Math.round( customWidth ) ) );
+	const height = Math.round( width * 9 / 16 ) + 30;
+	const position = preferredPosition( display, width, height );
+	anchorX = position.x;
+	anchorY = position.y;
+	mainWindow.setBounds( { ...position, width, height } );
+
+}
+
+function createMainWindow( rendererUrl ) {
+
+	const display = screen.getPrimaryDisplay();
+	const x = display.workArea.x + display.workArea.width - MINI_SIZE - 18;
+	const y = display.workArea.y + 18;
+	anchorX = x;
+	anchorY = y;
+	const window = new BrowserWindow( {
+		x,
+		y,
+		width: MINI_SIZE,
+		height: MINI_SIZE,
+		show: false,
+		frame: false,
+		transparent: true,
+		backgroundColor: '#00000000',
+		icon: appIconPath,
+		resizable: false,
+		maximizable: false,
+		minimizable: false,
+		closable: false,
+		skipTaskbar: true,
+		hasShadow: false,
+		alwaysOnTop: true,
+		title: 'Anchor TV',
+		webPreferences: {
+			preload: tvPreload,
+			contextIsolation: true,
+			sandbox: true,
+			nodeIntegration: false,
+			webviewTag: true,
+			spellcheck: false,
+			backgroundThrottling: false,
+		},
+	} );
+	mainWindow = window;
+	window.setAlwaysOnTop( true, 'screen-saver' );
+	Menu.setApplicationMenu( null );
+	window.setMenuBarVisibility( false );
+	installWebviewPolicy( window );
+	window.webContents.setWindowOpenHandler( ( { url } ) => {
+
+		if ( /^https?:/i.test( url ) ) void shell.openExternal( url );
+		return { action: 'deny' };
+
+	} );
+	window.once( 'ready-to-show', () => {
+
+		if ( ! smokeTest ) window.showInactive();
+		window.setAlwaysOnTop( true, 'screen-saver' );
+
+	} );
+	window.on( 'closed', () => {
+
+		if ( mainWindow === window ) mainWindow = null;
+
+	} );
+	window.on( 'moved', () => {
+
+		if ( window.isDestroyed() || displayState.mini || displayState.fullscreen ) return;
+		const bounds = window.getBounds();
+		anchorX = bounds.x;
+		anchorY = bounds.y;
+
+	} );
+	void window.loadURL( rendererUrl );
+	if ( smokeTest ) {
+
+		const timeout = setTimeout( () => {
+
+			console.error( 'Anchor TV smoke test timed out' );
+			app.exit( 1 );
+
+		}, 20000 );
+		window.webContents.once( 'did-finish-load', async () => {
+
+			try {
+
+				let state = null;
+				for ( let attempt = 0; attempt < 80; attempt ++ ) {
+
+					state = await window.webContents.executeJavaScript( `(() => {
+						const tv = window.__anchorTv;
+						const element = tv?.el;
+						const logo = element?.querySelector('.gm-bili-mini-logo');
+						const logoRect = logo?.getBoundingClientRect();
+						return {
+							ready: Boolean(tv && element?.isConnected),
+							mini: Boolean(element?.classList.contains('is-mini')),
+							webview: Boolean(document.querySelector('webview')),
+							width: window.innerWidth,
+							height: window.innerHeight,
+							logoWidth: logoRect?.width || 0,
+							logoHeight: logoRect?.height || 0,
+							logoTransform: logo ? getComputedStyle(logo).transform : '',
+						};
+					})()` );
+					if ( state.ready && state.mini ) break;
+					await new Promise( resolveWait => setTimeout( resolveWait, 100 ) );
+
+				}
+				const miniMove = await window.webContents.executeJavaScript( `(async () => {
+					const beforeX = window.screenX;
+					const beforeY = window.screenY;
+					const beforeWidth = window.innerWidth;
+					const beforeHeight = window.innerHeight;
+					window.anchorTv.beginWindowMove(beforeX, beforeY);
+					window.anchorTv.updateWindowMove(beforeX + 18, beforeY + 12);
+					window.anchorTv.endWindowMove();
+					await new Promise(resolveWait => setTimeout(resolveWait, 100));
+					return {
+						beforeX,
+						beforeY,
+						afterX: window.screenX,
+						afterY: window.screenY,
+						width: window.innerWidth,
+						height: window.innerHeight,
+						beforeWidth,
+						beforeHeight,
+					};
+				})()` );
+				const screenshotDir = process.env.ANCHOR_TV_SMOKE_SCREENSHOT_DIR?.trim()
+					|| app.getPath( 'temp' );
+				if ( smokeScreenshot ) {
+
+					await mkdir( screenshotDir, { recursive: true } );
+					const image = await window.webContents.capturePage();
+					await writeFile( join( screenshotDir, 'anchor-tv-mini.png' ), image.toPNG() );
+
+				}
+				const expanded = await window.webContents.executeJavaScript( `(async () => {
+					const tv = window.__anchorTv;
+					tv.el.hidden = false;
+					tv.el.classList.remove('is-mini');
+					tv._mini = false;
+					window.anchorTv.setDisplayState({
+						hidden: false,
+						mini: false,
+						fullscreen: false,
+						widthTier: 2,
+					});
+					await new Promise(resolveWait => setTimeout(resolveWait, 250));
+					const initialWidth = window.innerWidth;
+					const initialHeight = window.innerHeight;
+					window.anchorTv.beginWindowResize('right', 1000);
+					window.anchorTv.updateWindowResize(1120);
+					window.anchorTv.endWindowResize();
+					await new Promise(resolveWait => setTimeout(resolveWait, 120));
+					const resizedWidth = window.innerWidth;
+					const resizedHeight = window.innerHeight;
+					const expectedHeight = Math.round((resizedWidth * 9 / 16) + 30);
+					const dispatchKey = options => window.dispatchEvent(new KeyboardEvent('keydown', {
+						bubbles: true,
+						cancelable: true,
+						...options,
+					}));
+					dispatchKey({ code: 'KeyH', key: 'h', ctrlKey: true });
+					await new Promise(resolveWait => setTimeout(resolveWait, 40));
+					const fullscreenWithoutClick = tv.el.classList.contains('is-tv-fullscreen');
+					tv.el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+					dispatchKey({ code: 'KeyH', key: 'h', ctrlKey: true });
+					await new Promise(resolveWait => setTimeout(resolveWait, 80));
+					const ctrlHEntered = tv.el.classList.contains('is-tv-fullscreen');
+					dispatchKey({ code: 'KeyH', key: 'h', ctrlKey: true });
+					await new Promise(resolveWait => setTimeout(resolveWait, 80));
+					const ctrlHExited = !tv.el.classList.contains('is-tv-fullscreen');
+					dispatchKey({ code: 'KeyH', key: 'h', ctrlKey: true });
+					await new Promise(resolveWait => setTimeout(resolveWait, 80));
+					dispatchKey({ code: 'Escape', key: 'Escape' });
+					await new Promise(resolveWait => setTimeout(resolveWait, 80));
+					const escapeExited = !tv.el.classList.contains('is-tv-fullscreen');
+					const widthTierBefore = tv.widthTier;
+					dispatchKey({ code: 'KeyO', key: 'o' });
+					dispatchKey({ code: 'Equal', key: '=' });
+					dispatchKey({ code: 'Minus', key: '-' });
+					await new Promise(resolveWait => setTimeout(resolveWait, 30));
+					const removedShortcutsIgnored = !tv.el.classList.contains('is-mini') && tv.widthTier === widthTierBefore;
+					const picker = document.querySelector('.anchor-tv-picker-button');
+					const settings = document.querySelector('.anchor-tv-settings-button');
+					const fullscreen = document.querySelector('.is-fullscreen');
+					const menu = document.querySelector('.anchor-tv-video-list');
+					const panel = document.querySelector('.anchor-tv-settings');
+					const dragRegion = document.querySelector('.anchor-tv-drag-region');
+					const leftResize = document.querySelector('.anchor-tv-resize-handle.is-left');
+					const rightResize = document.querySelector('.anchor-tv-resize-handle.is-right');
+					const curtain = document.querySelector('.gm-bili-curtain');
+					const curtainHandle = document.querySelector('.gm-bili-curtain-handle');
+					const tvRect = tv.el.querySelector('.gm-bili-tv').getBoundingClientRect();
+					const dragRect = dragRegion?.getBoundingClientRect();
+					const curtainRect = curtain?.getBoundingClientRect();
+					const dragStyle = dragRegion ? getComputedStyle(dragRegion) : null;
+					const leftResizeStyle = leftResize ? getComputedStyle(leftResize) : null;
+					const rightResizeStyle = rightResize ? getComputedStyle(rightResize) : null;
+					const tvStyle = getComputedStyle(tv.el.querySelector('.gm-bili-tv'));
+					const controls = document.querySelector('.gm-bili-controls');
+					const settingsStyleBeforeHover = getComputedStyle(settings);
+					const settingsHiddenUntilHover = settingsStyleBeforeHover.opacity === '0'
+						&& settingsStyleBeforeHover.pointerEvents === 'none';
+					if (controls) {
+						controls.style.opacity = '1';
+						controls.style.visibility = 'visible';
+						controls.style.pointerEvents = 'auto';
+						controls.style.transform = 'translateY(0)';
+						controls.style.transition = 'none';
+					}
+					if (settings) {
+						settings.style.opacity = '1';
+						settings.style.visibility = 'visible';
+						settings.style.pointerEvents = 'auto';
+						settings.style.transform = 'translateY(0)';
+						settings.style.transition = 'none';
+					}
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					const pickerRect = picker?.getBoundingClientRect();
+					const settingsRect = settings?.getBoundingClientRect();
+					const hitAt = rect => rect ? document.elementFromPoint(
+						rect.left + rect.width / 2,
+						rect.top + rect.height / 2,
+					) : null;
+					const pickerHit = hitAt(pickerRect);
+					const settingsHit = hitAt(settingsRect);
+					const pickerHitTag = pickerHit ? pickerHit.tagName + '.' + String(pickerHit.className || '') : '';
+					const settingsHitTag = settingsHit ? settingsHit.tagName + '.' + String(settingsHit.className || '') : '';
+					const pickerHitTarget = Boolean(pickerHit?.closest?.('.anchor-tv-picker-button'));
+					const settingsHitTarget = Boolean(settingsHit?.closest?.('.anchor-tv-settings-button'));
+					const afterFullscreen = picker?.previousElementSibling === fullscreen;
+					const pickerIcon = Boolean(picker?.querySelector('svg'));
+					picker?.click();
+					await new Promise(resolveWait => setTimeout(resolveWait, 30));
+					const pickerOpen = Boolean(menu && !menu.hidden);
+					const menuRect = menu?.getBoundingClientRect();
+					const menuHit = hitAt(menuRect);
+					const menuClickable = Boolean(menuHit?.closest?.('.anchor-tv-video-list'));
+					tv.screen.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					const listClosesOnTvClick = Boolean(menu?.hidden);
+					picker?.click();
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					tv._handleElectronMessage({ type: 'player-focus' });
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					const listClosesOnPlayerClick = Boolean(menu?.hidden);
+					settings?.click();
+					await new Promise(resolveWait => setTimeout(resolveWait, 120));
+					const settingsOpen = Boolean(panel && !panel.hidden);
+					const panelRect = panel?.getBoundingClientRect();
+					const panelStyle = panel ? getComputedStyle(panel) : null;
+					const panelHit = hitAt(panelRect);
+					return {
+						width: window.innerWidth,
+						height: window.innerHeight,
+						initialWidth,
+						initialHeight,
+						resizedWidth,
+						resizedHeight,
+						expectedHeight,
+						resizePreservedRatio: Math.abs(resizedHeight - expectedHeight) <= 1,
+						fullscreenWithoutClick,
+						ctrlHEntered,
+						ctrlHExited,
+						escapeExited,
+						removedShortcutsIgnored,
+						dragRatio: dragRect && tvRect.height ? dragRect.height / tvRect.height * 100 : 0,
+						dragAppRegion: dragStyle?.getPropertyValue('-webkit-app-region')?.trim() || '',
+						settingsHiddenUntilHover,
+						leftResizeCursor: leftResizeStyle?.cursor || '',
+						rightResizeCursor: rightResizeStyle?.cursor || '',
+						curtainRatio: curtainRect && tvRect.height ? curtainRect.height / tvRect.height * 100 : 0,
+						curtainHandle: Boolean(curtainHandle),
+						filter: getComputedStyle(tv.el).filter,
+						tvBoxShadow: tvStyle.boxShadow,
+						pickerDisplay: picker ? getComputedStyle(picker).display : '',
+						videoItems: document.querySelectorAll('.anchor-tv-video-list-item').length,
+						settingsButton: Boolean(settings),
+						afterFullscreen,
+						pickerIcon,
+						pickerHitTarget,
+						settingsHitTarget,
+						pickerRect: pickerRect ? { x: pickerRect.x, y: pickerRect.y, width: pickerRect.width, height: pickerRect.height } : null,
+						settingsRect: settingsRect ? { x: settingsRect.x, y: settingsRect.y, width: settingsRect.width, height: settingsRect.height } : null,
+						pickerHitTag,
+						settingsHitTag,
+						pickerOpen,
+						menuClickable,
+						listClosesOnTvClick,
+						listClosesOnPlayerClick,
+						settingsOpen,
+						panelDisplay: panelStyle?.display || '',
+						panelVisibility: panelStyle?.visibility || '',
+						panelOpacity: panelStyle?.opacity || '',
+						panelRect: panelRect ? { x: panelRect.x, y: panelRect.y, width: panelRect.width, height: panelRect.height } : null,
+						panelHitTag: panelHit ? panelHit.tagName + '.' + String(panelHit.className || '') : '',
+						panelClickable: Boolean(panelHit?.closest?.('.anchor-tv-settings')),
+						panelChildren: panel?.children.length || 0,
+					};
+				})()` );
+				expanded.miniMoved = Math.abs( miniMove.afterX - miniMove.beforeX - 18 ) <= 1
+					&& Math.abs( miniMove.afterY - miniMove.beforeY - 12 ) <= 1;
+				expanded.miniMoveKeptSize = miniMove.width === miniMove.beforeWidth
+					&& miniMove.height === miniMove.beforeHeight;
+				if ( smokeScreenshot ) {
+
+					const image = await window.webContents.capturePage();
+					await writeFile( join( screenshotDir, 'anchor-tv-expanded.png' ), image.toPNG() );
+
+				}
+				const response = await fetch( `${ snapshotServer.url }/api/tv/health` );
+				const health = await response.json();
+				const trayExit = trayMenu?.getMenuItemById( 'quit-anchor-tv' );
+				const passed = state?.ready && state.mini && state.webview && health.ok
+					&& state.width === 55 && state.height === 55
+					&& state.logoWidth > 50 && state.logoHeight > 50
+					&& state.logoTransform === 'none'
+					&& expanded.width > 400 && expanded.pickerDisplay !== 'none'
+					&& expanded.resizedWidth > expanded.initialWidth
+					&& expanded.resizePreservedRatio
+					&& expanded.miniMoved && expanded.miniMoveKeptSize
+					&& !expanded.fullscreenWithoutClick
+					&& expanded.ctrlHEntered && expanded.ctrlHExited && expanded.escapeExited
+					&& expanded.removedShortcutsIgnored
+					&& Math.abs(expanded.dragRatio - 9) < 0.5 && expanded.dragAppRegion === 'drag'
+					&& expanded.settingsHiddenUntilHover
+					&& expanded.leftResizeCursor === 'ew-resize' && expanded.rightResizeCursor === 'ew-resize'
+					&& expanded.curtainRatio > 8 && expanded.curtainHandle
+					&& expanded.filter === 'none' && expanded.tvBoxShadow === 'none'
+					&& expanded.videoItems > 0 && expanded.settingsButton
+					&& expanded.afterFullscreen && expanded.pickerIcon
+					&& expanded.pickerHitTarget && expanded.settingsHitTarget
+					&& expanded.pickerOpen && expanded.menuClickable
+					&& expanded.listClosesOnTvClick && expanded.listClosesOnPlayerClick
+					&& expanded.settingsOpen
+					&& expanded.panelDisplay !== 'none' && expanded.panelVisibility !== 'hidden'
+					&& Number(expanded.panelOpacity) > 0 && expanded.panelRect?.width > 100
+					&& expanded.panelClickable && expanded.panelChildren > 0
+					&& Boolean( trayExit );
+				clearTimeout( timeout );
+				console.log( JSON.stringify( { passed, state, expanded, health } ) );
+				if ( passed ) trayExit.click();
+				else app.exit( 1 );
+
+			} catch ( error ) {
+
+				clearTimeout( timeout );
+				console.error( error );
+				app.exit( 1 );
+
+			}
+
+		} );
+
+	}
+	return window;
+
+}
+
+function showMainWindow() {
+
+	if ( ! mainWindow || mainWindow.isDestroyed() ) return;
+	mainWindow.show();
+	mainWindow.setAlwaysOnTop( true, 'screen-saver' );
+	mainWindow.focus();
+
+}
+
+function createTray() {
+
+	const image = nativeImage.createFromPath( trayIconPath );
+	if ( image.isEmpty() ) throw new Error( `不能读取 Anchor TV 托盘图标: ${ trayIconPath }` );
+	tray = new Tray( image.resize( { width: 20, height: 20 } ) );
+	tray.setToolTip( 'Anchor TV' );
+	tray.on( 'click', showMainWindow );
+	trayMenu = Menu.buildFromTemplate( [
+		{ label: '显示小电视', click: showMainWindow },
+		{
+			label: '收起为 logo',
+			click: () => {
+
+				if ( ! mainWindow ) return;
+				mainWindow.webContents.executeJavaScript( 'window.__anchorTv?.enterMini?.()' ).catch( () => {} );
+				showMainWindow();
+
+			},
+		},
+		{ type: 'separator' },
+		{
+			id: 'quit-anchor-tv',
+			label: '退出',
+			click: () => {
+
+				void quitAnchorTv();
+
+			},
+		},
+	] );
+	tray.setContextMenu( trayMenu );
+
+}
+
+async function quitAnchorTv() {
+
+	if ( shutdownPromise ) return shutdownPromise;
+	isQuitting = true;
+	shutdownPromise = ( async () => {
+
+		try {
+
+			await snapshotServer?.close();
+
+		} catch ( error ) {
+
+			console.warn( `Anchor TV snapshot server shutdown failed: ${ error.message }` );
+
+		}
+		snapshotServer = null;
+		try {
+
+			await rendererServer?.close?.();
+
+		} catch ( error ) {
+
+			console.warn( `Anchor TV renderer shutdown failed: ${ error.message }` );
+
+		}
+		rendererServer = null;
+		tray?.destroy();
+		tray = null;
+		trayMenu = null;
+		if ( mainWindow && ! mainWindow.isDestroyed() ) mainWindow.destroy();
+		mainWindow = null;
+		app.exit( 0 );
+
+	} )();
+	return shutdownPromise;
+
+}
+
+function createDesktopShortcut( shortcutPath = join( app.getPath( 'desktop' ), 'Anchor TV.lnk' ) ) {
+
+	if ( process.platform !== 'win32' ) return null;
+	const args = app.isPackaged
+		? ''
+		: `"${ join( projectRoot, 'electron', 'anchor-tv-main.mjs' ) }" --production`;
+	const operation = existsSync( shortcutPath ) ? 'update' : 'create';
+	const written = shell.writeShortcutLink( shortcutPath, operation, {
+		target: process.execPath,
+		args,
+		cwd: projectRoot,
+		description: 'Anchor TV',
+		icon: appIconPath,
+		iconIndex: 0,
+		appUserModelId: 'com.anchor.tv',
+	} );
+	return written ? shortcutPath : null;
+
+}
+
+ipcMain.handle( 'tidewater-bilibili:login-status', () => hasBilibiliLogin() );
+ipcMain.handle( 'tidewater-bilibili:open-login', () => openBilibiliLogin() );
+ipcMain.handle( 'tidewater-bilibili:set-quality', ( _event, qn ) => setBilibiliQuality( Number( qn ) ) );
+ipcMain.handle( 'tidewater-bilibili:disable-danmaku', () => disableBilibiliDanmaku() );
+ipcMain.handle( 'tidewater-bilibili:set-muted', ( _event, muted ) => setBilibiliMuted( Boolean( muted ) ) );
+ipcMain.handle( 'tidewater-bilibili:set-volume', ( _event, volume ) => setBilibiliVolume( Number( volume ) ) );
+ipcMain.handle( 'anchor-tv:list-pause-adapters', () => adapterHost?.list() || [] );
+ipcMain.handle( 'anchor-tv:set-pause-adapter-enabled', ( _event, id, enabled ) =>
+	adapterHost?.setEnabled( String( id || '' ), Boolean( enabled ) ) || [] );
+ipcMain.on( 'anchor-tv:display-state', ( _event, state ) => applyWindowState( state ) );
+ipcMain.on( 'anchor-tv:snapshot', ( _event, snapshot ) => {
+
+	snapshotServer?.update( snapshot );
+
+} );
+ipcMain.on( 'anchor-tv:window-resize', ( event, payload ) => {
+
+	if ( ! mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ) return;
+	if ( displayState.mini || displayState.fullscreen ) return;
+	const phase = payload?.phase;
+	if ( phase === 'start' ) {
+
+		if ( payload.side !== 'left' && payload.side !== 'right' ) return;
+		const screenX = Number( payload.screenX );
+		if ( ! Number.isFinite( screenX ) ) return;
+		resizeState = {
+			side: payload.side,
+			startScreenX: screenX,
+			bounds: mainWindow.getBounds(),
+		};
+		return;
+
+	}
+	if ( phase === 'move' && resizeState ) {
+
+		const screenX = Number( payload.screenX );
+		if ( ! Number.isFinite( screenX ) ) return;
+		const display = currentDisplay();
+		const delta = screenX - resizeState.startScreenX;
+		const requestedWidth = resizeState.side === 'right'
+			? resizeState.bounds.width + delta
+			: resizeState.bounds.width - delta;
+		const width = Math.round( Math.max( 320, Math.min( display.workArea.width * 0.9, requestedWidth ) ) );
+		const height = Math.round( width * 9 / 16 ) + 30;
+		const x = resizeState.side === 'left'
+			? resizeState.bounds.x + resizeState.bounds.width - width
+			: resizeState.bounds.x;
+		mainWindow.setBounds( { x: Math.round( x ), y: resizeState.bounds.y, width, height } );
+		customWidth = width;
+		anchorX = Math.round( x );
+		anchorY = resizeState.bounds.y;
+		return;
+
+	}
+	if ( phase === 'end' ) resizeState = null;
+
+} );
+ipcMain.on( 'anchor-tv:window-move', ( event, payload ) => {
+
+	if ( ! mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ) return;
+	if ( ! displayState.mini ) return;
+	const phase = payload?.phase;
+	if ( phase === 'start' ) {
+
+		const screenX = Number( payload.screenX );
+		const screenY = Number( payload.screenY );
+		if ( ! Number.isFinite( screenX ) || ! Number.isFinite( screenY ) ) return;
+		windowMoveState = {
+			startScreenX: screenX,
+			startScreenY: screenY,
+			bounds: mainWindow.getBounds(),
+		};
+		return;
+
+	}
+	if ( phase === 'move' && windowMoveState ) {
+
+		const screenX = Number( payload.screenX );
+		const screenY = Number( payload.screenY );
+		if ( ! Number.isFinite( screenX ) || ! Number.isFinite( screenY ) ) return;
+		const requestedX = windowMoveState.bounds.x + screenX - windowMoveState.startScreenX;
+		const requestedY = windowMoveState.bounds.y + screenY - windowMoveState.startScreenY;
+		const display = screen.getDisplayNearestPoint( {
+			x: requestedX + Math.floor( MINI_SIZE / 2 ),
+			y: requestedY + Math.floor( MINI_SIZE / 2 ),
+		} );
+		const x = Math.max( display.workArea.x - MINI_SIZE + 24,
+			Math.min( display.workArea.x + display.workArea.width - 24, requestedX ) );
+		const y = Math.max( display.workArea.y - MINI_SIZE + 24,
+			Math.min( display.workArea.y + display.workArea.height - 24, requestedY ) );
+		mainWindow.setPosition( Math.round( x ), Math.round( y ) );
+		anchorX = Math.round( x );
+		anchorY = Math.round( y );
+		return;
+
+	}
+	if ( phase === 'end' ) windowMoveState = null;
+
+} );
+ipcMain.on( 'tidewater-bilibili:tv-fullscreen', ( _event, active ) => {
+
+	const next = Boolean( active );
+	if ( next === bilibiliTvFullscreen ) return;
+	bilibiliTvFullscreen = next;
+	applyWindowState( { ...displayState, fullscreen: next }, { restoringFullscreen: ! next } );
+	void adapterHost?.dispatchFullscreen( next ).then( () => {
+
+		if ( mainWindow && ! mainWindow.isDestroyed() ) {
+			mainWindow.webContents.send( 'anchor-tv:pause-adapters-changed', adapterHost.list() );
+		}
+
+	} ).catch( error => console.warn( `Anchor TV adapter dispatch failed: ${ error.message }` ) );
+
+} );
+
+if ( ! hasSingleInstanceLock ) {
+
+	app.quit();
+
+} else {
+
+	app.on( 'second-instance', showMainWindow );
+	app.on( 'before-quit', event => {
+
+		if ( isQuitting ) return;
+		event.preventDefault();
+		void quitAnchorTv();
+
+	} );
+	app.on( 'window-all-closed', () => {
+
+		if ( isQuitting ) return;
+
+	} );
+
+	app.whenReady().then( async () => {
+
+		app.setAppUserModelId( 'com.anchor.tv' );
+		configureBilibiliSession();
+		await mkdir( app.getPath( 'userData' ), { recursive: true } );
+		adapterHost = new AnchorTvAdapterHost( {
+			adapterRoot,
+			settingsFile: join( app.getPath( 'userData' ), 'anchor-tv-adapters.json' ),
+		} );
+		await adapterHost.load();
+		snapshotServer = new AnchorTvSnapshotServer( {
+			port: TV_API_PORT,
+			sessionId: randomUUID(),
+		} );
+		try {
+
+			await snapshotServer.start();
+
+		} catch ( error ) {
+
+			snapshotServer = null;
+			if ( smokeTest ) throw error;
+			console.warn( `Anchor TV snapshot API unavailable: ${ error.message }` );
+
+		}
+		const rendererUrl = await ensureRenderer();
+		createMainWindow( rendererUrl );
+		createTray();
+		if ( createShortcutRequested ) {
+
+			const shortcut = createDesktopShortcut(
+				process.env.ANCHOR_TV_SHORTCUT_PATH?.trim() || undefined,
+			);
+			if ( shortcut ) console.log( `Desktop shortcut: ${ shortcut }` );
+			else console.warn( 'Anchor TV desktop shortcut was not created' );
+
+		}
+
+	} ).catch( error => {
+
+		console.error( 'Anchor TV startup failed', error );
+		app.exit( 1 );
+
+	} );
+
+}
