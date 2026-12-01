@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AnchorTvAdapterHost } from '../electron/anchor-tv-adapter-host.mjs';
 import { AnchorTvSnapshotServer } from '../electron/anchor-tv-snapshot-server.mjs';
+import { AnchorTvWindowStateStore } from '../electron/anchor-tv-window-state.mjs';
 
 const now = 1_800_000_000_000;
 const server = new AnchorTvSnapshotServer( {
@@ -48,6 +49,22 @@ try {
 
 const root = await mkdtemp( join( tmpdir(), 'anchor-tv-adapters-' ) );
 try {
+
+	const windowStateFile = join( root, 'window-state.json' );
+	const windowState = new AnchorTvWindowStateStore( windowStateFile );
+	assert.equal( await windowState.load(), null );
+	await windowState.save( { x: - 120, y: 640, width: 1554, height: 904 } );
+	await windowState.flush();
+	assert.deepEqual( await windowState.load(), { x: - 120, y: 640, width: 1554, height: 904 },
+		'multi-monitor negative coordinates and expanded size survive a restart' );
+	await writeFile( windowStateFile, JSON.stringify( {
+		version: 1,
+		mini: { x: 80, y: 90 },
+	} ), 'utf8' );
+	assert.deepEqual( await windowState.load(), { x: 80, y: 90 },
+		'legacy position-only state remains readable' );
+	await writeFile( windowStateFile, '{broken', 'utf8' );
+	assert.equal( await windowState.load(), null, 'invalid saved window state is ignored' );
 
 	const adapters = join( root, 'adapters' );
 	const settings = join( root, 'settings.json' );
@@ -102,4 +119,4 @@ try {
 
 }
 
-console.log( 'Anchor TV passed: current snapshot, explicit close, local HTTP source, adapter failure isolation and removable adapter discovery.' );
+console.log( 'Anchor TV passed: current snapshot, explicit close, window position/size persistence with legacy compatibility, adapter failure isolation and removable adapter discovery.' );

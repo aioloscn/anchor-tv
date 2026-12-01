@@ -60,48 +60,8 @@ body {
 	max-width: calc(100% - 52 * var(--tw-u));
 }
 
-.anchor-tv-settings-button {
-	position: absolute;
-	top: calc(7 * var(--tw-u));
-	right: calc(7 * var(--tw-u));
-	z-index: 25;
-	display: grid;
-	place-items: center;
-	width: calc(30 * var(--tw-u));
-	height: calc(30 * var(--tw-u));
-	border: 1px solid rgba(190, 215, 228, 0.18);
-	border-radius: calc(8 * var(--tw-u));
-	background: rgba(4, 10, 16, 0.66);
-	color: rgba(238, 246, 248, 0.9);
-	box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
-	cursor: pointer;
-	-webkit-backdrop-filter: blur(8px);
-	backdrop-filter: blur(8px);
-	pointer-events: auto;
-	-webkit-app-region: no-drag;
-	opacity: 0;
-	visibility: hidden;
-	pointer-events: none;
-	transform: translateY(calc(-4 * var(--tw-u)));
-	transition:
-		opacity var(--tw-fast) var(--tw-ease),
-		transform var(--tw-med) var(--tw-ease),
-		visibility 0s linear var(--tw-med);
-}
-
-.anchor-tv-root .gm-bili-tv:hover .anchor-tv-settings-button,
-.anchor-tv-settings-button[aria-expanded='true'] {
-	opacity: 1;
-	visibility: visible;
-	pointer-events: auto;
-	transform: translateY(0);
-	transition-delay: 0s;
-}
-
 .anchor-tv-picker-button:hover,
-.anchor-tv-picker-button[aria-expanded='true'],
-.anchor-tv-settings-button:hover,
-.anchor-tv-settings-button[aria-expanded='true'] {
+.anchor-tv-picker-button[aria-expanded='true'] {
 	color: var(--tw-aqua);
 	background: rgba(12, 31, 39, 0.9);
 }
@@ -117,13 +77,7 @@ body {
 	stroke-width: 1.8;
 }
 
-.anchor-tv-settings-button .tw-ico {
-	width: calc(17 * var(--tw-u));
-	height: calc(17 * var(--tw-u));
-}
-
-.anchor-tv-video-list,
-.anchor-tv-settings {
+.anchor-tv-video-list {
 	position: absolute;
 	width: min(calc(330 * var(--tw-u)), calc(100vw - 28px));
 	max-height: min(52vh, calc(360 * var(--tw-u)));
@@ -143,8 +97,7 @@ body {
 	z-index: 40;
 }
 
-.anchor-tv-video-list::-webkit-scrollbar,
-.anchor-tv-settings::-webkit-scrollbar {
+.anchor-tv-video-list::-webkit-scrollbar {
 	display: none;
 }
 
@@ -184,65 +137,50 @@ body {
 	white-space: nowrap;
 }
 
-.anchor-tv-settings {
-	top: calc(43 * var(--tw-u));
-	right: calc(7 * var(--tw-u));
-	z-index: 40;
-}
-
-.anchor-tv-video-list[hidden],
-.anchor-tv-settings[hidden] {
+.anchor-tv-video-list[hidden] {
 	display: none;
 }
 
-.anchor-tv-settings h2,
-.anchor-tv-settings p {
-	margin: 0;
+.anchor-tv-context-menu {
+	position: absolute;
+	z-index: 70;
+	padding: 4px;
+	border: 1px solid rgba(112, 169, 190, 0.28);
+	border-radius: calc(9 * var(--tw-u));
+	background: rgba(2, 6, 10, 0.98);
+	box-shadow:
+		0 14px 34px rgba(0, 0, 0, 0.72),
+		inset 0 1px 0 rgba(188, 229, 241, 0.05);
+	-webkit-backdrop-filter: blur(10px);
+	backdrop-filter: blur(10px);
 }
 
-.anchor-tv-settings h2 {
-	padding: calc(5 * var(--tw-u)) calc(8 * var(--tw-u)) calc(9 * var(--tw-u));
-	color: var(--tw-ink);
-	font-size: var(--tw-fs-sm);
-	font-weight: 600;
+.anchor-tv-context-menu[hidden] {
+	display: none;
 }
 
-.anchor-tv-settings-note {
-	padding: 0 calc(8 * var(--tw-u)) calc(9 * var(--tw-u));
-	color: var(--tw-ink-3);
-	font-size: var(--tw-fs-xs);
-	line-height: 1.5;
-}
-
-.anchor-tv-adapter-row {
-	display: grid;
-	grid-template-columns: minmax(0, 1fr) auto;
-	align-items: center;
-	gap: calc(10 * var(--tw-u));
-	padding: calc(9 * var(--tw-u)) calc(8 * var(--tw-u));
-	border-top: 1px solid var(--tw-line);
-}
-
-.anchor-tv-adapter-name {
-	color: var(--tw-ink-2);
-	font-size: var(--tw-fs-xs);
-}
-
-.anchor-tv-adapter-status {
+.anchor-tv-context-menu-item {
 	display: block;
-	margin-top: 3px;
-	color: var(--tw-ink-3);
-	font-size: calc(9.5 * var(--tw-u));
+	width: 100%;
+	padding: calc(7 * var(--tw-u)) calc(10 * var(--tw-u));
+	border: 0;
+	border-radius: calc(6 * var(--tw-u));
+	background: transparent;
+	color: rgba(231, 242, 245, 0.94);
+	font: 500 var(--tw-fs-xs) var(--tw-font);
+	line-height: 1.2;
+	text-align: left;
+	white-space: nowrap;
+	cursor: pointer;
 }
 
-.anchor-tv-adapter-row input {
-	width: 17px;
-	height: 17px;
-	accent-color: var(--tw-aqua);
+.anchor-tv-context-menu-item:hover,
+.anchor-tv-context-menu-item:focus-visible {
+	outline: 0;
+	background: rgba(44, 144, 168, 0.2);
+	color: rgb(205, 244, 251);
 }
 
-.anchor-tv-window.is-mini .anchor-tv-settings-button,
-.anchor-tv-window.is-mini .anchor-tv-settings,
 .anchor-tv-window.is-mini .anchor-tv-video-list {
 	display: none;
 }
@@ -293,4 +231,23 @@ body {
 
 .anchor-tv-root .gm-bili-window.is-mini.is-logo-dragging .gm-bili-mini-logo {
 	cursor: grabbing;
+}
+
+.anchor-tv-window.is-input-locked {
+	pointer-events: none !important;
+	cursor: default;
+}
+
+.anchor-tv-window.is-input-locked .anchor-tv-video-list,
+.anchor-tv-window.is-input-locked .anchor-tv-context-menu,
+.anchor-tv-window.is-input-locked .anchor-tv-drag-region,
+.anchor-tv-window.is-input-locked .anchor-tv-resize-handle,
+.anchor-tv-window.is-input-locked .gm-bili-controls,
+.anchor-tv-window.is-input-locked .gm-bili-progress-edge,
+.anchor-tv-window.is-input-locked .gm-bili-title,
+.anchor-tv-window.is-input-locked .gm-bili-curtain-handle {
+	opacity: 0 !important;
+	visibility: hidden !important;
+	pointer-events: none !important;
+	transition: none !important;
 }

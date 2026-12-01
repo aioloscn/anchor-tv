@@ -25,8 +25,8 @@ contextBridge.exposeInMainWorld( 'tidewaterElectron', Object.freeze( {
 contextBridge.exposeInMainWorld( 'anchorTv', Object.freeze( {
 	setDisplayState: ( state ) => ipcRenderer.send( 'anchor-tv:display-state', state ),
 	publishSnapshot: ( snapshot ) => ipcRenderer.send( 'anchor-tv:snapshot', snapshot ),
-	listPauseAdapters: () => ipcRenderer.invoke( 'anchor-tv:list-pause-adapters' ),
-	setPauseAdapterEnabled: ( id, enabled ) => ipcRenderer.invoke( 'anchor-tv:set-pause-adapter-enabled', id, enabled ),
+	getInputLocked: () => ipcRenderer.invoke( 'anchor-tv:get-input-lock' ),
+	lockInput: () => ipcRenderer.invoke( 'anchor-tv:lock-input' ),
 	beginWindowResize: ( side, screenX ) => ipcRenderer.send( 'anchor-tv:window-resize', {
 		phase: 'start',
 		side,
@@ -48,12 +48,12 @@ contextBridge.exposeInMainWorld( 'anchorTv', Object.freeze( {
 		screenY: Number( screenY ),
 	} ),
 	endWindowMove: () => ipcRenderer.send( 'anchor-tv:window-move', { phase: 'end' } ),
-	onPauseAdaptersChanged: ( callback ) => {
+	onInputLockChanged: ( callback ) => {
 
 		if ( typeof callback !== 'function' ) return () => {};
-		const handler = ( _event, adapters ) => callback( Array.isArray( adapters ) ? adapters : [] );
-		ipcRenderer.on( 'anchor-tv:pause-adapters-changed', handler );
-		return () => ipcRenderer.removeListener( 'anchor-tv:pause-adapters-changed', handler );
+		const handler = ( _event, locked ) => callback( locked === true );
+		ipcRenderer.on( 'anchor-tv:input-lock-changed', handler );
+		return () => ipcRenderer.removeListener( 'anchor-tv:input-lock-changed', handler );
 
 	},
 } ) );

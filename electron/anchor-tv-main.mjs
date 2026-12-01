@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron';
+import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron';
 import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer, preview } from 'vite';
 import { AnchorTvAdapterHost } from './anchor-tv-adapter-host.mjs';
 import { AnchorTvSnapshotServer } from './anchor-tv-snapshot-server.mjs';
+import { AnchorTvWindowStateStore } from './anchor-tv-window-state.mjs';
 
 const electronRoot = dirname( fileURLToPath( import.meta.url ) );
 const projectRoot = resolve( electronRoot, '..' );
@@ -24,9 +25,13 @@ const production = app.isPackaged || process.argv.includes( '--production' );
 const smokeTest = process.argv.includes( '--smoke-test' );
 const smokeScreenshot = smokeTest && process.argv.includes( '--smoke-screenshot' );
 const createShortcutRequested = process.argv.includes( '--create-desktop-shortcut' );
+const INPUT_LOCK_ACCELERATOR = 'Control+Alt+T';
 app.setName( 'Anchor TV' );
 app.setPath( 'userData', process.env.ANCHOR_TV_USER_DATA?.trim()
 	|| join( app.getPath( 'appData' ), 'AnchorTV' ) );
+const windowState = new AnchorTvWindowStateStore(
+	join( app.getPath( 'userData' ), 'anchor-tv-window-state.json' ),
+);
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 let mainWindow = null;
@@ -49,6 +54,8 @@ let resizeState = null;
 let windowMoveState = null;
 let anchorX = null;
 let anchorY = null;
+let inputLocked = false;
+let inputLockShortcutRegistered = false;
 
 app.commandLine.appendSwitch( 'autoplay-policy', 'no-user-gesture-required' );
 app.commandLine.appendSwitch( 'lang', 'zh-CN' );
@@ -426,6 +433,21 @@ function currentDisplay() {
 
 }
 
+function clampMiniPosition( position ) {
+
+	const display = screen.getDisplayNearestPoint( {
+		x: position.x + Math.floor( MINI_SIZE / 2 ),
+		y: position.y + Math.floor( MINI_SIZE / 2 ),
+	} );
+	return {
+		x: Math.max( display.workArea.x,
+			Math.min( display.workArea.x + display.workArea.width - MINI_SIZE, position.x ) ),
+		y: Math.max( display.workArea.y,
+			Math.min( display.workArea.y + display.workArea.height - MINI_SIZE, position.y ) ),
+	};
+
+}
+
 function preferredPosition( display, width, height ) {
 
 	if ( anchorX === null || anchorY === null ) {
@@ -440,6 +462,37 @@ function preferredPosition( display, width, height ) {
 		x: Math.max( display.workArea.x, Math.min( maxX, anchorX ) ),
 		y: Math.max( display.workArea.y, Math.min( maxY, anchorY ) ),
 	};
+
+}
+
+function expandedHeightForWidth( width ) {
+
+	return Math.round( width * 9 / 16 ) + 30;
+
+}
+
+function currentWindowStateSnapshot() {
+
+	const state = { x: anchorX, y: anchorY };
+	if ( Number.isSafeInteger( customWidth ) ) {
+
+		state.width = customWidth;
+		state.height = expandedHeightForWidth( customWidth );
+
+	}
+	return state;
+
+}
+
+function saveWindowState() {
+
+	if ( anchorX === null || anchorY === null ) return Promise.resolve( false );
+	return windowState.save( currentWindowStateSnapshot() ).catch( error => {
+
+		console.warn( `Anchor TV window state save failed: ${ error.message }` );
+		return false;
+
+	} );
 
 }
 
@@ -487,7 +540,7 @@ function applyWindowState( state, { restoringFullscreen = false } = {} ) {
 	const width = customWidth === null
 		? ratioWidth
 		: Math.max( 320, Math.min( Math.round( display.workArea.width * 0.9 ), Math.round( customWidth ) ) );
-	const height = Math.round( width * 9 / 16 ) + 30;
+	const height = expandedHeightForWidth( width );
 	const position = preferredPosition( display, width, height );
 	anchorX = position.x;
 	anchorY = position.y;
@@ -495,11 +548,80 @@ function applyWindowState( state, { restoringFullscreen = false } = {} ) {
 
 }
 
+function sendInputLockState() {
+
+	if ( ! mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed() ) return;
+	mainWindow.webContents.send( 'anchor-tv:input-lock-changed', inputLocked );
+
+}
+
+function syncInputLockTrayState() {
+
+	const item = trayMenu?.getMenuItemById( 'toggle-input-lock' );
+	if ( item ) item.label = inputLocked ? '解除鼠标穿透' : '锁定鼠标穿透';
+	tray?.setToolTip( inputLocked ? 'Anchor TV（鼠标穿透已锁定）' : 'Anchor TV' );
+
+}
+
+function setInputLocked( next ) {
+
+	if ( ! mainWindow || mainWindow.isDestroyed() ) return inputLocked;
+	const locked = Boolean( next );
+	try {
+
+		// Do not forward mouse moves: the overlay must stay visually inert while the
+		// game below receives both hover and click input.
+		mainWindow.setIgnoreMouseEvents( locked );
+
+	} catch ( error ) {
+
+		console.warn( `Anchor TV input lock unavailable: ${ error.message }` );
+		return inputLocked;
+
+	}
+	inputLocked = locked;
+	if ( inputLocked ) {
+
+		resizeState = null;
+		windowMoveState = null;
+
+	}
+	sendInputLockState();
+	syncInputLockTrayState();
+	return inputLocked;
+
+}
+
+function toggleInputLock() {
+
+	return setInputLocked( ! inputLocked );
+
+}
+
+function registerInputLockShortcut() {
+
+	if ( inputLockShortcutRegistered ) return true;
+	inputLockShortcutRegistered = globalShortcut.register( INPUT_LOCK_ACCELERATOR, toggleInputLock );
+	if ( inputLockShortcutRegistered ) {
+
+		console.log( `Anchor TV input lock shortcut: ${ INPUT_LOCK_ACCELERATOR }` );
+
+	} else {
+
+		console.warn( `Anchor TV input lock shortcut unavailable: ${ INPUT_LOCK_ACCELERATOR }` );
+
+	}
+	return inputLockShortcutRegistered;
+
+}
+
 function createMainWindow( rendererUrl ) {
 
 	const display = screen.getPrimaryDisplay();
-	const x = display.workArea.x + display.workArea.width - MINI_SIZE - 18;
-	const y = display.workArea.y + 18;
+	const saved = anchorX === null || anchorY === null
+		? null : clampMiniPosition( { x: anchorX, y: anchorY } );
+	const x = saved?.x ?? display.workArea.x + display.workArea.width - MINI_SIZE - 18;
+	const y = saved?.y ?? display.workArea.y + 18;
 	anchorX = x;
 	anchorY = y;
 	const window = new BrowserWindow( {
@@ -549,7 +671,13 @@ function createMainWindow( rendererUrl ) {
 	} );
 	window.on( 'closed', () => {
 
-		if ( mainWindow === window ) mainWindow = null;
+		if ( mainWindow === window ) {
+
+			mainWindow = null;
+			inputLocked = false;
+			syncInputLockTrayState();
+
+		}
 
 	} );
 	window.on( 'moved', () => {
@@ -560,6 +688,7 @@ function createMainWindow( rendererUrl ) {
 		anchorY = bounds.y;
 
 	} );
+	window.webContents.on( 'did-finish-load', sendInputLockState );
 	void window.loadURL( rendererUrl );
 	if ( smokeTest ) {
 
@@ -616,6 +745,7 @@ function createMainWindow( rendererUrl ) {
 						beforeHeight,
 					};
 				})()` );
+				const persistedMini = await windowState.load();
 				const screenshotDir = process.env.ANCHOR_TV_SMOKE_SCREENSHOT_DIR?.trim()
 					|| app.getPath( 'temp' );
 				if ( smokeScreenshot ) {
@@ -673,10 +803,8 @@ function createMainWindow( rendererUrl ) {
 					await new Promise(resolveWait => setTimeout(resolveWait, 30));
 					const removedShortcutsIgnored = !tv.el.classList.contains('is-mini') && tv.widthTier === widthTierBefore;
 					const picker = document.querySelector('.anchor-tv-picker-button');
-					const settings = document.querySelector('.anchor-tv-settings-button');
 					const fullscreen = document.querySelector('.is-fullscreen');
 					const menu = document.querySelector('.anchor-tv-video-list');
-					const panel = document.querySelector('.anchor-tv-settings');
 					const dragRegion = document.querySelector('.anchor-tv-drag-region');
 					const leftResize = document.querySelector('.anchor-tv-resize-handle.is-left');
 					const rightResize = document.querySelector('.anchor-tv-resize-handle.is-right');
@@ -690,9 +818,6 @@ function createMainWindow( rendererUrl ) {
 					const rightResizeStyle = rightResize ? getComputedStyle(rightResize) : null;
 					const tvStyle = getComputedStyle(tv.el.querySelector('.gm-bili-tv'));
 					const controls = document.querySelector('.gm-bili-controls');
-					const settingsStyleBeforeHover = getComputedStyle(settings);
-					const settingsHiddenUntilHover = settingsStyleBeforeHover.opacity === '0'
-						&& settingsStyleBeforeHover.pointerEvents === 'none';
 					if (controls) {
 						controls.style.opacity = '1';
 						controls.style.visibility = 'visible';
@@ -700,26 +825,15 @@ function createMainWindow( rendererUrl ) {
 						controls.style.transform = 'translateY(0)';
 						controls.style.transition = 'none';
 					}
-					if (settings) {
-						settings.style.opacity = '1';
-						settings.style.visibility = 'visible';
-						settings.style.pointerEvents = 'auto';
-						settings.style.transform = 'translateY(0)';
-						settings.style.transition = 'none';
-					}
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const pickerRect = picker?.getBoundingClientRect();
-					const settingsRect = settings?.getBoundingClientRect();
 					const hitAt = rect => rect ? document.elementFromPoint(
 						rect.left + rect.width / 2,
 						rect.top + rect.height / 2,
 					) : null;
 					const pickerHit = hitAt(pickerRect);
-					const settingsHit = hitAt(settingsRect);
 					const pickerHitTag = pickerHit ? pickerHit.tagName + '.' + String(pickerHit.className || '') : '';
-					const settingsHitTag = settingsHit ? settingsHit.tagName + '.' + String(settingsHit.className || '') : '';
 					const pickerHitTarget = Boolean(pickerHit?.closest?.('.anchor-tv-picker-button'));
-					const settingsHitTarget = Boolean(settingsHit?.closest?.('.anchor-tv-settings-button'));
 					const afterFullscreen = picker?.previousElementSibling === fullscreen;
 					const pickerIcon = Boolean(picker?.querySelector('svg'));
 					picker?.click();
@@ -736,12 +850,21 @@ function createMainWindow( rendererUrl ) {
 					tv._handleElectronMessage({ type: 'player-focus' });
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const listClosesOnPlayerClick = Boolean(menu?.hidden);
-					settings?.click();
-					await new Promise(resolveWait => setTimeout(resolveWait, 120));
-					const settingsOpen = Boolean(panel && !panel.hidden);
-					const panelRect = panel?.getBoundingClientRect();
-					const panelStyle = panel ? getComputedStyle(panel) : null;
-					const panelHit = hitAt(panelRect);
+					tv._handleElectronMessage({ type: 'context-menu', x: 300, y: 180 });
+					await new Promise(resolveWait => setTimeout(resolveWait, 30));
+					const contextMenu = document.querySelector('.anchor-tv-context-menu');
+					const contextMenuItem = contextMenu?.querySelector('.anchor-tv-context-menu-item');
+					const contextMenuRect = contextMenu?.getBoundingClientRect();
+					const contextMenuStyle = contextMenu ? getComputedStyle(contextMenu) : null;
+					const contextMenuItemStyle = contextMenuItem ? getComputedStyle(contextMenuItem) : null;
+					const contextMenuOpen = Boolean(contextMenu && !contextMenu.hidden);
+					const contextMenuLabel = contextMenuItem?.textContent?.trim() || '';
+					const contextMenuPaddingLeft = Number.parseFloat(contextMenuItemStyle?.paddingLeft || '0') || 0;
+					const contextMenuWidth = contextMenuRect?.width || 0;
+					contextMenuItem?.click();
+					await new Promise(resolveWait => setTimeout(resolveWait, 100));
+					const contextMenuLocked = tv.el.classList.contains('is-input-locked');
+					const contextMenuDismissed = Boolean(contextMenu?.hidden);
 					return {
 						width: window.innerWidth,
 						height: window.innerHeight,
@@ -758,7 +881,6 @@ function createMainWindow( rendererUrl ) {
 						removedShortcutsIgnored,
 						dragRatio: dragRect && tvRect.height ? dragRect.height / tvRect.height * 100 : 0,
 						dragAppRegion: dragStyle?.getPropertyValue('-webkit-app-region')?.trim() || '',
-						settingsHiddenUntilHover,
 						leftResizeCursor: leftResizeStyle?.cursor || '',
 						rightResizeCursor: rightResizeStyle?.cursor || '',
 						curtainRatio: curtainRect && tvRect.height ? curtainRect.height / tvRect.height * 100 : 0,
@@ -767,42 +889,82 @@ function createMainWindow( rendererUrl ) {
 						tvBoxShadow: tvStyle.boxShadow,
 						pickerDisplay: picker ? getComputedStyle(picker).display : '',
 						videoItems: document.querySelectorAll('.anchor-tv-video-list-item').length,
-						settingsButton: Boolean(settings),
+						settingsButtonAbsent: document.querySelector('.anchor-tv-settings-button') === null,
+						settingsPanelAbsent: document.querySelector('.anchor-tv-settings') === null,
 						afterFullscreen,
 						pickerIcon,
 						pickerHitTarget,
-						settingsHitTarget,
 						pickerRect: pickerRect ? { x: pickerRect.x, y: pickerRect.y, width: pickerRect.width, height: pickerRect.height } : null,
-						settingsRect: settingsRect ? { x: settingsRect.x, y: settingsRect.y, width: settingsRect.width, height: settingsRect.height } : null,
 						pickerHitTag,
-						settingsHitTag,
 						pickerOpen,
 						menuClickable,
 						listClosesOnTvClick,
 						listClosesOnPlayerClick,
-						settingsOpen,
-						panelDisplay: panelStyle?.display || '',
-						panelVisibility: panelStyle?.visibility || '',
-						panelOpacity: panelStyle?.opacity || '',
-						panelRect: panelRect ? { x: panelRect.x, y: panelRect.y, width: panelRect.width, height: panelRect.height } : null,
-						panelHitTag: panelHit ? panelHit.tagName + '.' + String(panelHit.className || '') : '',
-						panelClickable: Boolean(panelHit?.closest?.('.anchor-tv-settings')),
-						panelChildren: panel?.children.length || 0,
+						contextMenuOpen,
+						contextMenuLabel,
+						contextMenuLocked,
+						contextMenuDismissed,
+						contextMenuPaddingLeft,
+						contextMenuWidth,
+						contextMenuBackground: contextMenuStyle?.backgroundColor || '',
 					};
 				})()` );
 				expanded.miniMoved = Math.abs( miniMove.afterX - miniMove.beforeX - 18 ) <= 1
 					&& Math.abs( miniMove.afterY - miniMove.beforeY - 12 ) <= 1;
 				expanded.miniMoveKeptSize = miniMove.width === miniMove.beforeWidth
 					&& miniMove.height === miniMove.beforeHeight;
+				expanded.launchMini = { x: miniMove.beforeX, y: miniMove.beforeY };
+				expanded.persistedMini = persistedMini;
+				await windowState.flush();
+				const persistedExpanded = await windowState.load();
 				if ( smokeScreenshot ) {
 
 					const image = await window.webContents.capturePage();
 					await writeFile( join( screenshotDir, 'anchor-tv-expanded.png' ), image.toPNG() );
 
 				}
+				const inputLockShortcut = inputLockShortcutRegistered;
+				const lockedByShortcutTarget = setInputLocked( true );
+				await new Promise( resolveWait => setTimeout( resolveWait, 80 ) );
+				const inputLockedView = await window.webContents.executeJavaScript( `(() => {
+					const root = document.querySelector('.anchor-tv-window');
+					const picker = document.querySelector('.anchor-tv-picker-button');
+					const menu = document.querySelector('.anchor-tv-video-list');
+					const controls = document.querySelector('.gm-bili-controls');
+					const progressEdge = document.querySelector('.gm-bili-progress-edge');
+					const title = document.querySelector('.gm-bili-title');
+					const pickerStyle = picker ? getComputedStyle(picker) : null;
+					const controlsStyle = controls ? getComputedStyle(controls) : null;
+					const progressStyle = progressEdge ? getComputedStyle(progressEdge) : null;
+					const titleStyle = title ? getComputedStyle(title) : null;
+					return {
+						classApplied: Boolean(root?.classList.contains('is-input-locked')),
+						pickerExpanded: picker?.getAttribute('aria-expanded'),
+						menuHidden: Boolean(menu?.hidden),
+						pickerVisibility: pickerStyle?.visibility || '',
+						pickerPointerEvents: pickerStyle?.pointerEvents || '',
+						controlsVisibility: controlsStyle?.visibility || '',
+						controlsPointerEvents: controlsStyle?.pointerEvents || '',
+						progressVisibility: progressStyle?.visibility || '',
+						progressPointerEvents: progressStyle?.pointerEvents || '',
+						titleVisibility: titleStyle?.visibility || '',
+					};
+				})()` );
+				const unlockedByShortcutTarget = setInputLocked( false );
+				await new Promise( resolveWait => setTimeout( resolveWait, 50 ) );
+				const inputUnlockedView = await window.webContents.executeJavaScript( `(() => {
+					const root = document.querySelector('.anchor-tv-window');
+					return {
+						classRemoved: Boolean(root && !root.classList.contains('is-input-locked')),
+					};
+				})()` );
 				const response = await fetch( `${ snapshotServer.url }/api/tv/health` );
 				const health = await response.json();
 				const trayExit = trayMenu?.getMenuItemById( 'quit-anchor-tv' );
+				const trayLabels = trayMenu?.items.map( item => item.label ) || [];
+				const pauseMenu = trayMenu?.items.find( item => item.label === '兼容游戏暂停' );
+				const pauseAdapterLabels = pauseMenu?.submenu?.items.map( item => item.label ) || [];
+				const inputLockMenuType = trayMenu?.getMenuItemById( 'toggle-input-lock' )?.type;
 				const passed = state?.ready && state.mini && state.webview && health.ok
 					&& state.width === 55 && state.height === 55
 					&& state.logoWidth > 50 && state.logoHeight > 50
@@ -811,26 +973,58 @@ function createMainWindow( rendererUrl ) {
 					&& expanded.resizedWidth > expanded.initialWidth
 					&& expanded.resizePreservedRatio
 					&& expanded.miniMoved && expanded.miniMoveKeptSize
+					&& persistedMini?.x === miniMove.afterX && persistedMini?.y === miniMove.afterY
+					&& persistedExpanded?.width === expanded.resizedWidth
 					&& !expanded.fullscreenWithoutClick
 					&& expanded.ctrlHEntered && expanded.ctrlHExited && expanded.escapeExited
 					&& expanded.removedShortcutsIgnored
 					&& Math.abs(expanded.dragRatio - 9) < 0.5 && expanded.dragAppRegion === 'drag'
-					&& expanded.settingsHiddenUntilHover
 					&& expanded.leftResizeCursor === 'ew-resize' && expanded.rightResizeCursor === 'ew-resize'
 					&& expanded.curtainRatio > 8 && expanded.curtainHandle
 					&& expanded.filter === 'none' && expanded.tvBoxShadow === 'none'
-					&& expanded.videoItems > 0 && expanded.settingsButton
+					&& expanded.videoItems > 0
+					&& expanded.settingsButtonAbsent && expanded.settingsPanelAbsent
 					&& expanded.afterFullscreen && expanded.pickerIcon
-					&& expanded.pickerHitTarget && expanded.settingsHitTarget
+					&& expanded.pickerHitTarget
 					&& expanded.pickerOpen && expanded.menuClickable
 					&& expanded.listClosesOnTvClick && expanded.listClosesOnPlayerClick
-					&& expanded.settingsOpen
-					&& expanded.panelDisplay !== 'none' && expanded.panelVisibility !== 'hidden'
-					&& Number(expanded.panelOpacity) > 0 && expanded.panelRect?.width > 100
-					&& expanded.panelClickable && expanded.panelChildren > 0
+					&& inputLockShortcut && lockedByShortcutTarget && ! unlockedByShortcutTarget
+					&& inputLockedView.classApplied && inputLockedView.menuHidden
+					&& inputLockedView.pickerExpanded === 'false'
+					&& inputLockedView.pickerVisibility === 'hidden'
+					&& inputLockedView.pickerPointerEvents === 'none'
+					&& inputLockedView.controlsVisibility === 'hidden'
+					&& inputLockedView.controlsPointerEvents === 'none'
+					&& inputLockedView.progressVisibility === 'hidden'
+					&& inputLockedView.progressPointerEvents === 'none'
+					&& inputLockedView.titleVisibility === 'hidden'
+					&& inputUnlockedView.classRemoved
+					&& expanded.contextMenuOpen && expanded.contextMenuLabel === '锁定鼠标穿透'
+					&& expanded.contextMenuLocked && expanded.contextMenuDismissed
+					&& expanded.contextMenuPaddingLeft < 20 && expanded.contextMenuWidth < 180
+					&& !trayLabels.includes('显示小电视')
+					&& trayLabels.includes('锁定鼠标穿透')
+					&& !trayLabels.some( label => label.includes('Ctrl+Alt+T') )
+					&& inputLockMenuType === 'normal'
+					&& pauseMenu?.submenu?.items.length > 0
+					&& pauseAdapterLabels.length > 0
 					&& Boolean( trayExit );
 				clearTimeout( timeout );
-				console.log( JSON.stringify( { passed, state, expanded, health } ) );
+				console.log( JSON.stringify( {
+					passed,
+					state,
+					expanded,
+					health,
+					inputLock: {
+						shortcut: inputLockShortcut,
+						locked: inputLockedView,
+						unlocked: inputUnlockedView,
+					},
+					tray: {
+						labels: trayLabels,
+						pauseAdapters: pauseAdapterLabels,
+					},
+				} ) );
 				if ( passed ) trayExit.click();
 				else app.exit( 1 );
 
@@ -858,15 +1052,43 @@ function showMainWindow() {
 
 }
 
-function createTray() {
+function handleTrayClick() {
 
-	const image = nativeImage.createFromPath( trayIconPath );
-	if ( image.isEmpty() ) throw new Error( `不能读取 Anchor TV 托盘图标: ${ trayIconPath }` );
-	tray = new Tray( image.resize( { width: 20, height: 20 } ) );
-	tray.setToolTip( 'Anchor TV' );
-	tray.on( 'click', showMainWindow );
+	if ( inputLocked ) setInputLocked( false );
+	showMainWindow();
+
+}
+
+function buildAdapterTraySubmenu() {
+
+	const adapters = adapterHost?.list() || [];
+	if ( adapters.length === 0 ) return [ { label: '未安装兼容适配器', enabled: false } ];
+	return adapters.map( adapter => ( {
+		id: `pause-adapter:${ adapter.id }`,
+		label: adapter.status === 'unavailable'
+			? `${ adapter.displayName }（不可用）`
+			: adapter.displayName,
+		type: 'checkbox',
+		checked: Boolean( adapter.enabled ),
+		click: item => {
+
+			void adapterHost?.setEnabled( adapter.id, item.checked )
+				.then( rebuildTrayMenu )
+				.catch( error => {
+
+					console.warn( `Anchor TV adapter setting failed: ${ error.message }` );
+					rebuildTrayMenu();
+
+				} );
+
+		},
+	} ) );
+
+}
+
+function rebuildTrayMenu() {
+
 	trayMenu = Menu.buildFromTemplate( [
-		{ label: '显示小电视', click: showMainWindow },
 		{
 			label: '收起为 logo',
 			click: () => {
@@ -876,6 +1098,17 @@ function createTray() {
 				showMainWindow();
 
 			},
+		},
+		{
+			label: '兼容游戏暂停',
+			submenu: buildAdapterTraySubmenu(),
+		},
+		{ type: 'separator' },
+		{
+			id: 'toggle-input-lock',
+			label: '锁定鼠标穿透',
+			type: 'normal',
+			click: toggleInputLock,
 		},
 		{ type: 'separator' },
 		{
@@ -888,7 +1121,19 @@ function createTray() {
 			},
 		},
 	] );
-	tray.setContextMenu( trayMenu );
+	if ( tray ) tray.setContextMenu( trayMenu );
+	return trayMenu;
+
+}
+
+function createTray() {
+
+	const image = nativeImage.createFromPath( trayIconPath );
+	if ( image.isEmpty() ) throw new Error( `不能读取 Anchor TV 托盘图标: ${ trayIconPath }` );
+	tray = new Tray( image.resize( { width: 20, height: 20 } ) );
+	tray.setToolTip( 'Anchor TV' );
+	tray.on( 'click', handleTrayClick );
+	rebuildTrayMenu();
 
 }
 
@@ -898,6 +1143,17 @@ async function quitAnchorTv() {
 	isQuitting = true;
 	shutdownPromise = ( async () => {
 
+		if ( anchorX !== null && anchorY !== null ) {
+
+			await saveWindowState();
+
+		} else {
+
+			await windowState.flush();
+
+		}
+		globalShortcut.unregister( INPUT_LOCK_ACCELERATOR );
+		inputLockShortcutRegistered = false;
 		try {
 
 			await snapshotServer?.close();
@@ -921,8 +1177,14 @@ async function quitAnchorTv() {
 		tray?.destroy();
 		tray = null;
 		trayMenu = null;
-		if ( mainWindow && ! mainWindow.isDestroyed() ) mainWindow.destroy();
+		if ( mainWindow && ! mainWindow.isDestroyed() ) {
+
+			mainWindow.setIgnoreMouseEvents( false );
+			mainWindow.destroy();
+
+		}
 		mainWindow = null;
+		inputLocked = false;
 		app.exit( 0 );
 
 	} )();
@@ -956,9 +1218,13 @@ ipcMain.handle( 'tidewater-bilibili:set-quality', ( _event, qn ) => setBilibiliQ
 ipcMain.handle( 'tidewater-bilibili:disable-danmaku', () => disableBilibiliDanmaku() );
 ipcMain.handle( 'tidewater-bilibili:set-muted', ( _event, muted ) => setBilibiliMuted( Boolean( muted ) ) );
 ipcMain.handle( 'tidewater-bilibili:set-volume', ( _event, volume ) => setBilibiliVolume( Number( volume ) ) );
-ipcMain.handle( 'anchor-tv:list-pause-adapters', () => adapterHost?.list() || [] );
-ipcMain.handle( 'anchor-tv:set-pause-adapter-enabled', ( _event, id, enabled ) =>
-	adapterHost?.setEnabled( String( id || '' ), Boolean( enabled ) ) || [] );
+ipcMain.handle( 'anchor-tv:get-input-lock', () => inputLocked );
+ipcMain.handle( 'anchor-tv:lock-input', event => {
+
+	if ( ! mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ) return false;
+	return setInputLocked( true );
+
+} );
 ipcMain.on( 'anchor-tv:display-state', ( _event, state ) => applyWindowState( state ) );
 ipcMain.on( 'anchor-tv:snapshot', ( _event, snapshot ) => {
 
@@ -1004,7 +1270,12 @@ ipcMain.on( 'anchor-tv:window-resize', ( event, payload ) => {
 		return;
 
 	}
-	if ( phase === 'end' ) resizeState = null;
+	if ( phase === 'end' ) {
+
+		resizeState = null;
+		void saveWindowState();
+
+	}
 
 } );
 ipcMain.on( 'anchor-tv:window-move', ( event, payload ) => {
@@ -1046,7 +1317,12 @@ ipcMain.on( 'anchor-tv:window-move', ( event, payload ) => {
 		return;
 
 	}
-	if ( phase === 'end' ) windowMoveState = null;
+	if ( phase === 'end' ) {
+
+		windowMoveState = null;
+		void saveWindowState();
+
+	}
 
 } );
 ipcMain.on( 'tidewater-bilibili:tv-fullscreen', ( _event, active ) => {
@@ -1057,9 +1333,7 @@ ipcMain.on( 'tidewater-bilibili:tv-fullscreen', ( _event, active ) => {
 	applyWindowState( { ...displayState, fullscreen: next }, { restoringFullscreen: ! next } );
 	void adapterHost?.dispatchFullscreen( next ).then( () => {
 
-		if ( mainWindow && ! mainWindow.isDestroyed() ) {
-			mainWindow.webContents.send( 'anchor-tv:pause-adapters-changed', adapterHost.list() );
-		}
+		rebuildTrayMenu();
 
 	} ).catch( error => console.warn( `Anchor TV adapter dispatch failed: ${ error.message }` ) );
 
@@ -1072,6 +1346,12 @@ if ( ! hasSingleInstanceLock ) {
 } else {
 
 	app.on( 'second-instance', showMainWindow );
+	app.on( 'will-quit', () => {
+
+		globalShortcut.unregisterAll();
+		inputLockShortcutRegistered = false;
+
+	} );
 	app.on( 'before-quit', event => {
 
 		if ( isQuitting ) return;
@@ -1090,6 +1370,16 @@ if ( ! hasSingleInstanceLock ) {
 		app.setAppUserModelId( 'com.anchor.tv' );
 		configureBilibiliSession();
 		await mkdir( app.getPath( 'userData' ), { recursive: true } );
+		const savedWindowPosition = await windowState.load();
+		if ( savedWindowPosition ) {
+
+			const position = clampMiniPosition( savedWindowPosition );
+			anchorX = position.x;
+			anchorY = position.y;
+			customWidth = Number.isSafeInteger( savedWindowPosition.width )
+				? savedWindowPosition.width : null;
+
+		}
 		adapterHost = new AnchorTvAdapterHost( {
 			adapterRoot,
 			settingsFile: join( app.getPath( 'userData' ), 'anchor-tv-adapters.json' ),
@@ -1113,6 +1403,7 @@ if ( ! hasSingleInstanceLock ) {
 		const rendererUrl = await ensureRenderer();
 		createMainWindow( rendererUrl );
 		createTray();
+		registerInputLockShortcut();
 		if ( createShortcutRequested ) {
 
 			const shortcut = createDesktopShortcut(

@@ -448,11 +448,27 @@ function installPlayerShortcutBridge() {
 
 }
 
+function installContextMenuBridge() {
+
+	document.addEventListener( 'contextmenu', ( event ) => {
+
+		event.preventDefault();
+		event.stopImmediatePropagation();
+		send( 'context-menu', {
+			x: Number.isFinite( event.clientX ) ? event.clientX : 0,
+			y: Number.isFinite( event.clientY ) ? event.clientY : 0,
+		} );
+
+	}, true );
+
+}
+
 function boot() {
 
 	installFocusMode();
 	installVideoClickGuard();
 	installPlayerShortcutBridge();
+	installContextMenuBridge();
 	scanVideo();
 	enforceSinglePlayback();
 	observer?.disconnect();

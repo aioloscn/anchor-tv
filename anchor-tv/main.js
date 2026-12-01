@@ -6,7 +6,7 @@ import { icon } from '../src/ui/icons.js';
 const host = document.getElementById( 'anchor-tv-root' );
 let config = EMPTY_BILIBILI_CONFIG;
 let configUnsubscribe = null;
-let adapterState = [];
+let inputLocked = false;
 
 try {
 
@@ -27,25 +27,24 @@ window.__anchorTv = tv;
 const transport = window.anchorTv;
 const tvBody = tv.el.querySelector( '.gm-bili-tv' );
 const picker = buildPicker();
-const settings = buildSettings();
+const contextMenu = buildInputLockMenu();
 const dragRegion = buildDragRegion();
 const resizeHandles = buildResizeHandles();
 tv.onInteract = event => {
 
 	const target = event?.target;
-	if ( target?.closest?.( '.anchor-tv-picker-button, .anchor-tv-video-list, .anchor-tv-settings-button, .anchor-tv-settings' ) ) return;
+	if ( target?.closest?.( '.anchor-tv-picker-button, .anchor-tv-video-list, .anchor-tv-context-menu' ) ) return;
 	picker.setOpen( false );
-	settings.setOpen( false );
+	contextMenu.setOpen( false );
 
 };
-const unsubscribeAdapterChanges = transport?.onPauseAdaptersChanged?.( next => {
-
-	adapterState = next;
-	renderAdapterSettings();
-
-} );
-tvBody.append( picker.menu, dragRegion, ...resizeHandles, settings.button, settings.panel );
+tv.onContextMenuRequest = request => openInputLockMenu( request.x, request.y );
+tvBody.append( picker.menu, contextMenu.menu, dragRegion, ...resizeHandles );
 tv.el.classList.add( 'anchor-tv-window' );
+const unsubscribeInputLock = transport?.onInputLockChanged?.( applyInputLockState );
+const initialInputLock = transport?.getInputLocked?.();
+initialInputLock?.then( applyInputLockState ).catch( error =>
+	console.warn( 'Anchor TV input lock state unavailable', error ) );
 
 tv.onDisplayStateChange = state => {
 
@@ -65,7 +64,6 @@ tv.onItemChange = () => {
 await tv.start( { mini: true } );
 installMiniLogoDragging();
 rebuildPicker();
-void refreshAdapters();
 configUnsubscribe = subscribeBilibiliConfig( next => {
 
 	config = next;
@@ -79,7 +77,7 @@ const snapshotTimer = setInterval( publishSnapshot, 1000 );
 window.addEventListener( 'pagehide', () => {
 
 	configUnsubscribe?.();
-	unsubscribeAdapterChanges?.();
+	unsubscribeInputLock?.();
 	clearInterval( snapshotTimer );
 	tv.dispose();
 
@@ -116,12 +114,12 @@ function buildPicker() {
 		button, menu,
 		setOpen( open ) {
 
-			menu.hidden = ! open;
-			button.setAttribute( 'aria-expanded', String( open ) );
-			button.classList.toggle( 'is-open', open );
-			if ( open ) {
+			const nextOpen = Boolean( open && ! inputLocked );
+			menu.hidden = ! nextOpen;
+			button.setAttribute( 'aria-expanded', String( nextOpen ) );
+			button.classList.toggle( 'is-open', nextOpen );
+			if ( nextOpen ) {
 
-				settings.setOpen( false );
 				syncPicker();
 				menu.querySelector( '.is-current' )?.focus( { preventScroll: true } );
 
@@ -132,45 +130,37 @@ function buildPicker() {
 
 }
 
-function buildSettings() {
+function buildInputLockMenu() {
 
-	const button = document.createElement( 'button' );
-	button.type = 'button';
-	button.className = 'anchor-tv-settings-button';
-	button.setAttribute( 'aria-label', '小电视设置' );
-	button.setAttribute( 'aria-haspopup', 'dialog' );
-	button.setAttribute( 'aria-expanded', 'false' );
-	button.innerHTML = icon( 'sliders' );
-	button.hidden = ! transport?.listPauseAdapters;
-	const panel = document.createElement( 'div' );
-	panel.className = 'anchor-tv-settings';
-	panel.setAttribute( 'role', 'dialog' );
-	panel.setAttribute( 'aria-label', '兼容游戏暂停设置' );
-	panel.hidden = true;
-	const setOpen = open => {
-
-		panel.hidden = ! open;
-		button.setAttribute( 'aria-expanded', String( open ) );
-		if ( open ) {
-
-			picker.setOpen( false );
-			void refreshAdapters();
-
-		}
-
-	};
-	button.addEventListener( 'click', event => {
+	const menu = document.createElement( 'div' );
+	menu.className = 'anchor-tv-context-menu';
+	menu.setAttribute( 'role', 'menu' );
+	menu.setAttribute( 'aria-label', '小电视右键菜单' );
+	menu.hidden = true;
+	const lock = document.createElement( 'button' );
+	lock.type = 'button';
+	lock.className = 'anchor-tv-context-menu-item';
+	lock.setAttribute( 'role', 'menuitem' );
+	lock.textContent = '锁定鼠标穿透';
+	lock.addEventListener( 'pointerdown', event => event.stopPropagation() );
+	lock.addEventListener( 'click', event => {
 
 		event.stopPropagation();
-		setOpen( panel.hidden );
+		menu.hidden = true;
+		void transport?.lockInput?.();
 
 	} );
-	button.addEventListener( 'pointerdown', event => event.stopPropagation() );
-	panel.addEventListener( 'pointerdown', event => event.stopPropagation() );
-
+	menu.append( lock );
 	return {
-		button, panel,
-		setOpen,
+		menu,
+		lock,
+		setOpen( open ) {
+
+			const nextOpen = Boolean( open && ! inputLocked );
+			menu.hidden = ! nextOpen;
+			if ( nextOpen ) lock.focus( { preventScroll: true } );
+
+		},
 	};
 
 }
@@ -294,6 +284,17 @@ function setPickerOpen( open ) {
 
 }
 
+function applyInputLockState( locked ) {
+
+	inputLocked = locked === true;
+	tv.el.classList.toggle( 'is-input-locked', inputLocked );
+	if ( ! inputLocked ) return;
+	picker.setOpen( false );
+	contextMenu.setOpen( false );
+	document.activeElement?.blur?.();
+
+}
+
 function rebuildPicker() {
 
 	const entries = bilibiliVideoPlaylist( config.sources );
@@ -342,68 +343,6 @@ function syncPicker() {
 
 }
 
-async function refreshAdapters() {
-
-	if ( ! transport?.listPauseAdapters ) return;
-	try {
-
-		adapterState = await transport.listPauseAdapters();
-		if ( ! Array.isArray( adapterState ) ) adapterState = [];
-
-	} catch {
-
-		adapterState = [];
-
-	}
-	renderAdapterSettings();
-
-}
-
-function renderAdapterSettings() {
-
-	const heading = document.createElement( 'h2' );
-	heading.textContent = '兼容游戏暂停';
-	const note = document.createElement( 'p' );
-	note.className = 'anchor-tv-settings-note';
-	note.textContent = '小电视进入全屏时发送通用事件；这里只启用已安装的适配器。';
-	const rows = adapterState.map( adapter => {
-
-		const row = document.createElement( 'label' );
-		row.className = 'anchor-tv-adapter-row';
-		const label = document.createElement( 'span' );
-		label.className = 'anchor-tv-adapter-name';
-		label.textContent = adapter.displayName || adapter.id;
-		const status = document.createElement( 'span' );
-		status.className = 'anchor-tv-adapter-status';
-		status.textContent = adapter.status || '已安装';
-		label.append( status );
-		const input = document.createElement( 'input' );
-		input.type = 'checkbox';
-		input.checked = Boolean( adapter.enabled );
-		input.addEventListener( 'change', async () => {
-
-			input.disabled = true;
-			try {
-
-				const next = await transport?.setPauseAdapterEnabled?.( adapter.id, input.checked );
-				if ( Array.isArray( next ) ) adapterState = next;
-				renderAdapterSettings();
-
-			} finally {
-
-				input.disabled = false;
-
-			}
-
-		} );
-		row.append( label, input );
-		return row;
-
-	} );
-	settings.panel.replaceChildren( heading, note, ...rows );
-
-}
-
 function publishSnapshot() {
 
 	if ( ! transport?.publishSnapshot ) return;
@@ -423,6 +362,47 @@ function publishSnapshot() {
 document.addEventListener( 'pointerdown', event => {
 
 	if ( ! picker.button.contains( event.target ) && ! picker.menu.contains( event.target ) ) picker.setOpen( false );
-	if ( ! settings.button.contains( event.target ) && ! settings.panel.contains( event.target ) ) settings.setOpen( false );
+	if ( ! contextMenu.menu.contains( event.target ) ) contextMenu.setOpen( false );
 
 }, true );
+
+document.addEventListener( 'contextmenu', event => {
+
+	if ( event.target?.closest?.( '.anchor-tv-context-menu' ) || ! tv.el.contains( event.target ) ) return;
+	event.preventDefault();
+	event.stopPropagation();
+	openInputLockMenu( event.clientX, event.clientY );
+
+}, true );
+
+document.addEventListener( 'keydown', event => {
+
+	if ( event.key !== 'Escape' || contextMenu.menu.hidden ) return;
+	event.preventDefault();
+	event.stopImmediatePropagation();
+	contextMenu.setOpen( false );
+
+}, true );
+
+window.addEventListener( 'blur', () => contextMenu.setOpen( false ) );
+
+function openInputLockMenu( clientX, clientY ) {
+
+	if ( inputLocked || tv.displayState.mini || tv.el.hidden ) return;
+	picker.setOpen( false );
+	contextMenu.setOpen( true );
+	const tvRect = tvBody.getBoundingClientRect();
+	const menuRect = contextMenu.menu.getBoundingClientRect();
+	const edge = 6;
+	const requestedX = Number( clientX );
+	const requestedY = Number( clientY );
+	const left = Math.max( edge,
+		Math.min( tvRect.width - menuRect.width - edge,
+			( Number.isFinite( requestedX ) ? requestedX : tvRect.left + tvRect.width / 2 ) - tvRect.left ) );
+	const top = Math.max( edge,
+		Math.min( tvRect.height - menuRect.height - edge,
+			( Number.isFinite( requestedY ) ? requestedY : tvRect.top + tvRect.height / 2 ) - tvRect.top ) );
+	contextMenu.menu.style.left = `${ Math.round( left ) }px`;
+	contextMenu.menu.style.top = `${ Math.round( top ) }px`;
+
+}

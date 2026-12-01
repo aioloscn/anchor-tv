@@ -1699,6 +1699,18 @@ export class BilibiliWindow {
 	_handleElectronMessage( message ) {
 
 		if ( ! message || typeof message !== 'object' ) return;
+		if ( message.type === 'context-menu' ) {
+
+			const rect = this.screen.getBoundingClientRect();
+			const x = Number( message.x );
+			const y = Number( message.y );
+			this.onContextMenuRequest?.( {
+				x: rect.left + Math.max( 0, Math.min( rect.width, Number.isFinite( x ) ? x : rect.width / 2 ) ),
+				y: rect.top + Math.max( 0, Math.min( rect.height, Number.isFinite( y ) ? y : rect.height / 2 ) ),
+			} );
+			return;
+
+		}
 		if ( message.type === 'player-focus' ) {
 
 			this._setKeyboardActive( true );
