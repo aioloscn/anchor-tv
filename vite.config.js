@@ -1,9 +1,10 @@
 import { defineConfig } from 'vite';
 import { bilibiliConfigPlugin } from './tools/bilibili-config.mjs';
 import { bilibiliMetadataPlugin } from './tools/bilibili-metadata.mjs';
+import { youtubePlaylistPlugin } from './tools/youtube-playlist.mjs';
 
 export default defineConfig( {
-	plugins: [ bilibiliMetadataPlugin(), bilibiliConfigPlugin() ],
+	plugins: [ bilibiliMetadataPlugin(), youtubePlaylistPlugin(), bilibiliConfigPlugin() ],
 	optimizeDeps: { noDiscovery: true, entries: [] },
 	css: { postcss: { plugins: [] } },
 	preview: { host: '127.0.0.1' },

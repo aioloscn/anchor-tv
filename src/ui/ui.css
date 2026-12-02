@@ -782,8 +782,8 @@ body {
 	aspect-ratio: 16 / 9;
 	overflow: hidden;
 	border: 0;
-	border-radius: var(--tw-r-tab);
-	background: #070b11;
+	border-radius: calc(9 * var(--tw-u));
+	background: transparent;
 	box-shadow: 0 calc(12 * var(--tw-u)) calc(32 * var(--tw-u)) calc(-12 * var(--tw-u)) rgba(0, 0, 0, 0.55);
 }
 
@@ -792,6 +792,10 @@ body {
 	inset: 0;
 	overflow: hidden;
 	border-radius: inherit;
+	background: transparent;
+}
+
+.gm-bili-window:not(.is-loaded) .gm-bili-screen {
 	background:
 		radial-gradient(circle at 50% 45%, rgba(43, 174, 236, 0.2), transparent 42%),
 		#05080e;
@@ -813,9 +817,9 @@ body {
 	position: absolute;
 	top: 0;
 	left: 0;
-	z-index: 2;
+	z-index: 19;
 	width: 100%;
-	height: var(--gm-bili-curtain-height, 9%);
+	height: var(--gm-bili-curtain-height, 0%);
 	min-height: 0;
 	max-height: 80%;
 	box-sizing: border-box;
@@ -830,7 +834,7 @@ body {
 	left: 0;
 	z-index: 20;
 	height: calc(8 * var(--tw-u));
-	border-top: 1px solid #000;
+	border-top: 0;
 	background: transparent;
 	cursor: ns-resize;
 	pointer-events: auto;
@@ -841,7 +845,6 @@ body {
 
 .gm-bili-curtain-handle:hover,
 .gm-bili-window.is-curtain-dragging .gm-bili-curtain-handle {
-	border-top-color: #000;
 	background: transparent;
 }
 
@@ -1441,6 +1444,7 @@ body {
 
 .gm-bili-window.is-loaded .gm-bili-frame {
 	opacity: 1;
+	background: transparent;
 }
 
 .gm-bili-placeholder {
@@ -1512,7 +1516,7 @@ body {
 	z-index: 2;
 	border-radius: inherit;
 	pointer-events: none;
-	box-shadow: inset 0 0 0 1px var(--tw-line);
+	box-shadow: none;
 	background: none;
 }
 
@@ -1520,7 +1524,7 @@ body {
 	position: absolute;
 	top: calc(8 * var(--tw-u));
 	left: calc(8 * var(--tw-u));
-	z-index: 3;
+	z-index: 21;
 	max-width: calc(100% - 16 * var(--tw-u));
 	height: auto;
 	padding: 0;

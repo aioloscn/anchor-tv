@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "defaultVideo": "唐探",
   "sources": [
     {
       "id": "唐探",
@@ -97,37 +96,54 @@
       "end": "2:07:34"
     },
     {
-      "id": "hk-cinema-collection",
-      "title": "港片合集",
-      "url": "https://www.bilibili.com/video/BV1EZM96kEoa",
+      "title": "少年包青天",
+      "platform": "youtube",
+      "url": "https://www.youtube.com/playlist?list=PLvpAVnYN4lb37mfTV29H3T--lQ3uNUG-F",
       "items": [
-        {
-          "bvid": "BV1EZM96kEoa",
-          "page": 16,
-          "title": "意外",
-          "sort": 150,
-          "start": "00:00:00",
-          "end": "1:22:22"
-        },
-        {
-          "bvid": "BV1EZM96kEoa",
-          "page": 2,
-          "title": "枪火",
-          "sort": 160,
-          "start": "00:00:00",
-          "end": "1:23:32"
-        },
-        {
-          "bvid": "BV1EZM96kEoa",
-          "page": 6,
-          "title": "黑社会2：以和为贵",
-          "sort": 170,
-          "start": "00:00:00",
-          "end": "1:30:22"
-        }
+        { "videoId": "FNh83sQvm9c", "title": "少年包青天 EP01", "sort": 14501, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "pqX8T2GB9_o", "title": "少年包青天 EP02", "sort": 14502, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "cFVJ7kaCQCw", "title": "少年包青天 EP03", "sort": 14503, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "Q82YdJulkxw", "title": "少年包青天 EP04", "sort": 14504, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "1hmp3IVbEJ8", "title": "少年包青天 EP05", "sort": 14505, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "Isg-i7BBE28", "title": "少年包青天 EP06", "sort": 14506, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "1cFKjcMgRrY", "title": "少年包青天 EP07", "sort": 14507, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "heuALjDMj5g", "title": "少年包青天 EP08", "sort": 14508, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "gbes03A82XI", "title": "少年包青天 EP09", "sort": 14509, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "PlY9gO8EHSM", "title": "少年包青天 EP10", "sort": 14510, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "srKYCHRq02A", "title": "少年包青天 EP11", "sort": 14511, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "nj6reoZa_xg", "title": "少年包青天 EP12", "sort": 14512, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "sUU4deuRat4", "title": "少年包青天 EP13", "sort": 14513, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "ZXlD8GYeLMs", "title": "少年包青天 EP14", "sort": 14514, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "OMJqaqI2NKI", "title": "少年包青天 EP15", "sort": 14515, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "b0g39f3Pzts", "title": "少年包青天 EP16", "sort": 14516, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "FdAPEVRTMus", "title": "少年包青天 EP17", "sort": 14517, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "7DaXoRAOFYQ", "title": "少年包青天 EP18", "sort": 14518, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "PAxpOxtzh40", "title": "少年包青天 EP19", "sort": 14519, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "qbgz9MFiz4o", "title": "少年包青天 EP20", "sort": 14520, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "ahmpgM2aTvU", "title": "少年包青天 EP21", "sort": 14521, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "sPhOMo0zgNA", "title": "少年包青天 EP22", "sort": 14522, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "vyqb85gb8N0", "title": "少年包青天 EP23", "sort": 14523, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "yFh1CejmZjM", "title": "少年包青天 EP24", "sort": 14524, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "bO6fxk5gOoM", "title": "少年包青天 EP25", "sort": 14525, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "l0k6_8nZt5Y", "title": "少年包青天 EP26", "sort": 14526, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "HmC0fJGP6Dg", "title": "少年包青天 EP27", "sort": 14527, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "y2DGv1uQtL8", "title": "少年包青天 EP28", "sort": 14528, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "UD0aFK-oPPQ", "title": "少年包青天 EP29", "sort": 14529, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "djwLnqezaY0", "title": "少年包青天 EP30", "sort": 14530, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "J0P5FPBx_QQ", "title": "少年包青天 EP31", "sort": 14531, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "dVAvVEm6oeQ", "title": "少年包青天 EP32", "sort": 14532, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "bUvxL0Mp-a0", "title": "少年包青天 EP33", "sort": 14533, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "dlzX1WREPGY", "title": "少年包青天 EP34", "sort": 14534, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "pjaSBfCvwdo", "title": "少年包青天 EP35", "sort": 14535, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "q1t_Z1yoTmA", "title": "少年包青天 EP36", "sort": 14536, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "6hGFvkgDEjw", "title": "少年包青天 EP37", "sort": 14537, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "XeIDN9B0LVw", "title": "少年包青天 EP38", "sort": 14538, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "54oqydcAM64", "title": "少年包青天 EP39", "sort": 14539, "start": "0:02:02", "end": "0:45:05" },
+        { "videoId": "C2Tgf-Et7U0", "title": "少年包青天 EP40", "sort": 14540, "start": "0:02:02", "end": "0:45:05" }
       ]
     },
     {
+      "display": false,
       "title": "武林外传",
       "url": "https://www.bilibili.com/video/BV1BZ1uzWEgB",
       "items": [
@@ -164,6 +180,14 @@
         {
           "page": 11, "title": "武林外传78-81", "sort": 1011, "start": "2:00:01", "end": "4:56:51"
         }
+      ]
+    },
+    {
+      "display": true,
+      "title": "行尸走肉",
+      "url": "https://www.bilibili.com/video/BV11daQ6BEzi",
+      "items": [
+        { "page": 1, "title": "行尸走肉第一季", "sort": 1101, "end": "4:51:35" }
       ]
     }
   ]

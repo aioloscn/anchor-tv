@@ -1,9 +1,11 @@
-import { BilibiliWindow, bilibiliVideoPlaylist } from '../src/ui/BilibiliWindow.js';
+import { BilibiliWindow, bilibiliVideoPlaylist, videoSourceKey } from '../src/ui/BilibiliWindow.js';
 import { bilibiliDefaultSource, EMPTY_BILIBILI_CONFIG } from '../src/ui/BilibiliConfig.js';
 import { loadBilibiliConfig, subscribeBilibiliConfig } from '../src/ui/BilibiliConfigClient.js';
 import { icon } from '../src/ui/icons.js';
 
 const host = document.getElementById( 'anchor-tv-root' );
+const PLAYBACK_STATE_KEY = 'anchor-tv:last-playback:v1';
+const smokeMode = new URLSearchParams( globalThis.location?.search || '' ).has( 'smoke-test' );
 let config = EMPTY_BILIBILI_CONFIG;
 let configUnsubscribe = null;
 let inputLocked = false;
@@ -18,11 +20,19 @@ try {
 
 }
 
+const restoredPlayback = smokeMode ? null : loadPlaybackState();
+const restoredPlaybackEntry = findPlaybackEntry( restoredPlayback, config.sources );
 const tv = new BilibiliWindow( host, {
 	config,
-	source: bilibiliDefaultSource( config ),
+	source: restoredPlaybackEntry?.source || bilibiliDefaultSource( config ),
 } );
+if ( restoredPlaybackEntry ) {
+
+	tv.restorePlaybackPosition( restoredPlaybackEntry.itemIndex, restoredPlayback.positionSeconds );
+
+}
 window.__anchorTv = tv;
+window.__anchorTvFlushPlayback = () => savePlaybackState( { force: true } );
 
 const transport = window.anchorTv;
 const tvBody = tv.el.querySelector( '.gm-bili-tv' );
@@ -39,7 +49,8 @@ tv.onInteract = event => {
 
 };
 tv.onContextMenuRequest = request => openInputLockMenu( request.x, request.y );
-tvBody.append( picker.menu, contextMenu.menu, dragRegion, ...resizeHandles );
+tvBody.append( picker.menu, contextMenu.menu, ...resizeHandles );
+tv.el.append( dragRegion );
 tv.el.classList.add( 'anchor-tv-window' );
 const unsubscribeInputLock = transport?.onInputLockChanged?.( applyInputLockState );
 const initialInputLock = transport?.getInputLocked?.();
@@ -49,6 +60,7 @@ initialInputLock?.then( applyInputLockState ).catch( error =>
 tv.onDisplayStateChange = state => {
 
 	transport?.setDisplayState?.( state );
+	if ( state.mini ) savePlaybackState( { force: true } );
 	if ( state.hidden ) return;
 	if ( ! state.mini ) publishSnapshot();
 
@@ -57,6 +69,13 @@ tv.onVideoTitleChange = () => publishSnapshot();
 tv.onItemChange = () => {
 
 	syncPicker();
+	savePlaybackState( { force: true } );
+	publishSnapshot();
+
+};
+tv.onPlaylistChange = () => {
+
+	rebuildPicker();
 	publishSnapshot();
 
 };
@@ -73,9 +92,72 @@ configUnsubscribe = subscribeBilibiliConfig( next => {
 
 }, error => console.warn( 'Anchor TV config update ignored', error ) );
 
+let lastSavedPlaybackState = '';
+
+function loadPlaybackState() {
+
+	try {
+
+		const value = JSON.parse( globalThis.localStorage?.getItem( PLAYBACK_STATE_KEY ) || 'null' );
+		if ( ! value || typeof value !== 'object' || value.version !== 1 ) return null;
+		if ( typeof value.sourceKey !== 'string' || ! value.sourceKey ) return null;
+		if ( value.platform !== 'bilibili' && value.platform !== 'youtube' ) return null;
+		const positionSeconds = Number( value.positionSeconds );
+		if ( ! Number.isFinite( positionSeconds ) || positionSeconds < 0 ) return null;
+		return {
+			...value,
+			positionSeconds,
+			itemIndex: Number.isSafeInteger( Number( value.itemIndex ) ) ? Number( value.itemIndex ) : null,
+		};
+
+	} catch {
+
+		return null;
+
+	}
+
+}
+
+function findPlaybackEntry( state, sources ) {
+
+	if ( ! state ) return null;
+	const entries = bilibiliVideoPlaylist( sources );
+	const sourceEntries = entries.filter( ( entry ) => entry.sourceKey === state.sourceKey && entry.platform === state.platform );
+	const exact = sourceEntries.find( ( entry ) => state.platform === 'youtube'
+		? Boolean( state.videoId && entry.videoId === state.videoId )
+		: Boolean( state.bvid && entry.bvid === state.bvid && entry.page === Number( state.page ) ) );
+	if ( exact ) return exact;
+	if ( state.itemIndex !== null ) return sourceEntries.find( ( entry ) => entry.itemIndex === state.itemIndex ) || null;
+	return null;
+
+}
+
+function savePlaybackState( { force = false } = {} ) {
+
+	if ( smokeMode ) return false;
+	try {
+
+		const state = tv.playbackPersistenceState();
+		if ( ! state ) return false;
+		const serialized = JSON.stringify( state );
+		if ( ! force && serialized === lastSavedPlaybackState ) return false;
+		globalThis.localStorage?.setItem( PLAYBACK_STATE_KEY, serialized );
+		lastSavedPlaybackState = serialized;
+		return true;
+
+	} catch ( error ) {
+
+		console.debug( 'Anchor TV playback state could not be saved', error );
+		return false;
+
+	}
+
+}
+
 const snapshotTimer = setInterval( publishSnapshot, 1000 );
 window.addEventListener( 'pagehide', () => {
 
+	savePlaybackState( { force: true } );
 	configUnsubscribe?.();
 	unsubscribeInputLock?.();
 	clearInterval( snapshotTimer );
@@ -226,10 +308,18 @@ function installMiniLogoDragging() {
 	let suppressClick = false;
 	tv.el.addEventListener( 'click', event => {
 
-		if ( ! suppressClick ) return;
-		suppressClick = false;
+		if ( suppressClick ) {
+
+			suppressClick = false;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			return;
+
+		}
+		if ( ! tv.el.classList.contains( 'is-mini' ) ) return;
 		event.preventDefault();
 		event.stopImmediatePropagation();
+		openMiniVideoList();
 
 	}, true );
 	tv.el.addEventListener( 'pointerdown', event => {
@@ -284,6 +374,13 @@ function setPickerOpen( open ) {
 
 }
 
+function openMiniVideoList() {
+
+	if ( ! tv.expandFromMini( { load: true, autoplay: false } ) ) return;
+	picker.setOpen( false );
+
+}
+
 function applyInputLockState( locked ) {
 
 	inputLocked = locked === true;
@@ -331,7 +428,7 @@ function rebuildPicker() {
 
 function syncPicker() {
 
-	const sourceKey = tv.source?.id || tv.source?.bvid || tv.source?.url;
+	const sourceKey = videoSourceKey( tv.source );
 	for ( const item of picker.menu.querySelectorAll( '.anchor-tv-video-list-item' ) ) {
 
 		const active = item.sourceKey === sourceKey && item.itemIndex === tv.itemIndex;
@@ -345,6 +442,7 @@ function syncPicker() {
 
 function publishSnapshot() {
 
+	savePlaybackState();
 	if ( ! transport?.publishSnapshot ) return;
 	const display = tv.displayState;
 	const video = display.mini || display.hidden ? null : tv.currentVideoContext();

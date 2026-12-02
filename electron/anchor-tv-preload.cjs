@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld( 'tidewaterElectron', Object.freeze( {
 	getBilibiliLoginStatus: () => ipcRenderer.invoke( 'tidewater-bilibili:login-status' ),
 	openBilibiliLogin: () => ipcRenderer.invoke( 'tidewater-bilibili:open-login' ),
 	setBilibiliQuality: ( qn ) => ipcRenderer.invoke( 'tidewater-bilibili:set-quality', qn ),
+	getYouTubeQualityState: () => ipcRenderer.invoke( 'anchor-tv:youtube-quality-state' ),
+	setYouTubeQuality: ( level ) => ipcRenderer.invoke( 'anchor-tv:youtube-set-quality', String( level || '' ) ),
 	disableBilibiliDanmaku: () => ipcRenderer.invoke( 'tidewater-bilibili:disable-danmaku' ),
 	setBilibiliMuted: ( muted ) => ipcRenderer.invoke( 'tidewater-bilibili:set-muted', muted ),
 	setBilibiliVolume: ( volume ) => ipcRenderer.invoke( 'tidewater-bilibili:set-volume', volume ),

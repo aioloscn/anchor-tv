@@ -13,6 +13,7 @@
     "smoke:production": "npm run build && electron . --production --smoke-test",
     "test": "node test/anchor-tv.mjs",
     "build": "vite build",
+    "smoke:youtube": "electron test/youtube-network-smoke.cjs",
     "preview": "vite preview"
   },
   "devDependencies": {

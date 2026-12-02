@@ -124,6 +124,23 @@ function currentVideoKey() {
 
 }
 
+function currentQuality() {
+
+	const active = document.querySelector(
+		'.bpx-player-ctrl-quality-menu-item.bpx-state-active, .bpx-player-ctrl-quality-menu-item[aria-checked="true"]'
+	);
+	const activeQn = Number( active?.dataset.value );
+	if ( Number.isFinite( activeQn ) && activeQn >= 0 ) return activeQn;
+	try {
+
+		const playerQn = Number( window.player?.getQuality?.() );
+		if ( Number.isFinite( playerQn ) && playerQn >= 0 ) return playerQn;
+
+	} catch {}
+	return null;
+
+}
+
 function currentState( extra = {} ) {
 
 	if ( ! video ) return { attached: false, ...extra };
@@ -139,6 +156,7 @@ function currentState( extra = {} ) {
 		readyState: video.readyState,
 		muted: video.muted || video.volume === 0,
 		volume: video.volume,
+		quality: currentQuality(),
 		...extra,
 	};
 
@@ -229,8 +247,17 @@ function findQualityItem( qn ) {
 function requestQuality( qn ) {
 
 	if ( ! document.querySelector( '.bpx-player-ctrl-quality' ) ) return false;
+	if ( currentQuality() === Number( qn ) ) {
+
+		send( 'quality-requested', { qn: Number( qn ) } );
+		return true;
+
+	}
 	const item = findQualityItem( qn );
 	if ( ! item ) return false;
+	if ( item.getAttribute( 'aria-disabled' ) === 'true'
+		|| item.classList.contains( 'bpx-state-disabled' )
+		|| item.disabled ) return false;
 	const result = document.querySelector( '.bpx-player-ctrl-quality-result' );
 	try {
 
@@ -248,7 +275,7 @@ function requestQuality( qn ) {
 
 }
 
-function scheduleQuality() {
+function scheduleQuality( attempt = 0 ) {
 
 	clearTimeout( qualityTimer );
 	if ( ! config.requestQuality ) return;
@@ -259,8 +286,9 @@ function scheduleQuality() {
 
 		if ( qualityRequested ) return;
 		qualityRequested = requestQuality( qn );
+		if ( ! qualityRequested && attempt < 20 ) scheduleQuality( attempt + 1 );
 
-	}, 900 );
+	}, attempt === 0 ? 900 : 500 );
 
 }
 

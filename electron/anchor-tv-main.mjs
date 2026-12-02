@@ -13,10 +13,12 @@ const electronRoot = dirname( fileURLToPath( import.meta.url ) );
 const projectRoot = resolve( electronRoot, '..' );
 const tvPreload = join( electronRoot, 'anchor-tv-preload.cjs' );
 const bilibiliPreload = join( electronRoot, 'bilibili-preload.cjs' );
+const youtubePreload = join( electronRoot, 'youtube-preload.cjs' );
 const adapterRoot = join( electronRoot, 'anchor-tv-adapters' );
 const trayIconPath = join( electronRoot, 'assets', 'anchor-tv-tray.png' );
 const appIconPath = join( electronRoot, 'assets', 'anchor-tv.ico' );
 const BILIBILI_PARTITION = 'persist:tidewater-bilibili';
+const YOUTUBE_PARTITION = 'persist:anchor-tv-youtube';
 const TV_UI_PORT = Number( process.env.ANCHOR_TV_RENDERER_PORT ) || 5192;
 const TV_API_PORT = Number( process.env.ANCHOR_TV_API_PORT ) || 5193;
 const MINI_SIZE = 55;
@@ -26,6 +28,21 @@ const smokeTest = process.argv.includes( '--smoke-test' );
 const smokeScreenshot = smokeTest && process.argv.includes( '--smoke-screenshot' );
 const createShortcutRequested = process.argv.includes( '--create-desktop-shortcut' );
 const INPUT_LOCK_ACCELERATOR = 'Control+Alt+T';
+const YOUTUBE_QUALITY_LEVELS = new Set( [
+	'auto', 'highres', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny',
+] );
+const YOUTUBE_QUALITY_LABELS = {
+	auto: '自动',
+	highres: '4320p',
+	hd2160: '2160p',
+	hd1440: '1440p',
+	hd1080: '1080p',
+	hd720: '720p',
+	large: '480p',
+	medium: '360p',
+	small: '240p',
+	tiny: '144p',
+};
 app.setName( 'Anchor TV' );
 app.setPath( 'userData', process.env.ANCHOR_TV_USER_DATA?.trim()
 	|| join( app.getPath( 'appData' ), 'AnchorTV' ) );
@@ -42,7 +59,8 @@ let adapterHost = null;
 let tray = null;
 let trayMenu = null;
 let shutdownPromise = null;
-let bilibiliGuest = null;
+let videoGuest = null;
+let activeGuestPlatform = null;
 let isQuitting = false;
 let bilibiliTvFullscreen = false;
 let qualityGeneration = 0;
@@ -105,6 +123,58 @@ function isAllowedBilibiliVideo( rawUrl ) {
 
 }
 
+function isYouTubeHost( rawUrl ) {
+
+	try {
+
+		const url = new URL( rawUrl );
+		const host = url.hostname.toLowerCase();
+		return url.protocol === 'https:'
+			&& ( host === 'youtube.com' || host.endsWith( '.youtube.com' )
+				|| host === 'youtube-nocookie.com' || host.endsWith( '.youtube-nocookie.com' ) );
+
+	} catch {
+
+		return false;
+
+	}
+
+}
+
+function isAllowedYouTubeVideo( rawUrl ) {
+
+	if ( rawUrl === '' || rawUrl === 'about:blank' ) return true;
+	try {
+
+		const url = new URL( rawUrl );
+		return url.protocol === 'https:'
+			&& ( url.hostname === 'www.youtube.com' || url.hostname === 'youtube.com' || url.hostname === 'www.youtube-nocookie.com' )
+			&& url.pathname.startsWith( '/embed/' );
+
+	} catch {
+
+		return false;
+
+	}
+
+}
+
+function videoPlatformForUrl( rawUrl ) {
+
+	if ( isAllowedBilibiliVideo( rawUrl ) && rawUrl !== '' && rawUrl !== 'about:blank' ) return 'bilibili';
+	if ( isAllowedYouTubeVideo( rawUrl ) && rawUrl !== '' && rawUrl !== 'about:blank' ) return 'youtube';
+	return null;
+
+}
+
+function videoPlatformForPartition( partition ) {
+
+	if ( partition === YOUTUBE_PARTITION ) return 'youtube';
+	if ( partition === BILIBILI_PARTITION ) return 'bilibili';
+	return null;
+
+}
+
 function configureBilibiliSession() {
 
 	const biliSession = session.fromPartition( BILIBILI_PARTITION );
@@ -125,6 +195,51 @@ function configureBilibiliSession() {
 	biliSession.setPermissionRequestHandler( ( _webContents, _permission, callback ) => callback( false ) );
 	biliSession.on( 'will-download', event => event.preventDefault() );
 	return biliSession;
+
+}
+
+function localProxyConfiguration() {
+
+	const proxyRules = process.env.HTTPS_PROXY?.trim() || process.env.HTTP_PROXY?.trim() || '';
+	if ( ! proxyRules ) return null;
+	return {
+		proxyRules,
+		proxyBypassRules: 'localhost;127.0.0.1;<local>',
+	};
+
+}
+
+async function configureYouTubeSession() {
+
+	const youtubeSession = session.fromPartition( YOUTUBE_PARTITION );
+	youtubeSession.setUserAgent( bilibiliUserAgent(), 'zh-CN,zh;q=0.9,en;q=0.7' );
+	youtubeSession.setWebRTCIPHandlingPolicy?.( 'disable_non_proxied_udp' );
+	const proxyConfiguration = localProxyConfiguration();
+	if ( proxyConfiguration ) await youtubeSession.setProxy( proxyConfiguration );
+	const rendererOrigin = `http://127.0.0.1:${ TV_UI_PORT }`;
+	youtubeSession.webRequest.onBeforeSendHeaders( {
+		urls: [
+			'https://www.youtube.com/embed/*',
+			'https://youtube.com/embed/*',
+			'https://www.youtube-nocookie.com/embed/*',
+		],
+	}, ( details, callback ) => {
+
+		const requestHeaders = { ...details.requestHeaders };
+		for ( const name of Object.keys( requestHeaders ) ) {
+
+			if ( /^(?:referer|origin)$/i.test( name ) ) delete requestHeaders[ name ];
+
+		}
+		requestHeaders.Referer = `${ rendererOrigin }/anchor-tv/index.html`;
+		requestHeaders.Origin = rendererOrigin;
+		callback( { requestHeaders } );
+
+	} );
+	youtubeSession.setPermissionCheckHandler( () => false );
+	youtubeSession.setPermissionRequestHandler( ( _webContents, _permission, callback ) => callback( false ) );
+	youtubeSession.on( 'will-download', event => event.preventDefault() );
+	return youtubeSession;
 
 }
 
@@ -198,15 +313,22 @@ function installWebviewPolicy( window ) {
 
 	window.webContents.on( 'will-attach-webview', ( event, webPreferences, params ) => {
 
-		if ( ! isAllowedBilibiliVideo( params.src ) ) {
+		const platform = videoPlatformForUrl( params.src ) || videoPlatformForPartition( params.partition );
+		const allowed = platform === 'youtube'
+			? isAllowedYouTubeVideo( params.src )
+			: platform === 'bilibili'
+				? isAllowedBilibiliVideo( params.src )
+				: false;
+		const partitionedPlatform = videoPlatformForPartition( params.partition );
+		if ( ! allowed || partitionedPlatform && partitionedPlatform !== platform ) {
 
 			event.preventDefault();
 			return;
 
 		}
 		delete webPreferences.preloadURL;
-		webPreferences.preload = bilibiliPreload;
-		webPreferences.partition = BILIBILI_PARTITION;
+		webPreferences.preload = platform === 'youtube' ? youtubePreload : bilibiliPreload;
+		webPreferences.partition = platform === 'youtube' ? YOUTUBE_PARTITION : BILIBILI_PARTITION;
 		webPreferences.nodeIntegration = false;
 		webPreferences.nodeIntegrationInSubFrames = false;
 		webPreferences.contextIsolation = true;
@@ -217,7 +339,12 @@ function installWebviewPolicy( window ) {
 	} );
 	window.webContents.on( 'did-attach-webview', ( _event, guest ) => {
 
-		bilibiliGuest = guest;
+		videoGuest = guest;
+		activeGuestPlatform = guest.session === session.fromPartition( YOUTUBE_PARTITION )
+			? 'youtube'
+			: guest.session === session.fromPartition( BILIBILI_PARTITION )
+				? 'bilibili'
+				: videoPlatformForUrl( guest.getURL() );
 		guest.setUserAgent( bilibiliUserAgent() );
 		guest.setWindowOpenHandler( () => ( { action: 'deny' } ) );
 		guest.on( 'before-input-event', ( event, input ) => {
@@ -247,9 +374,12 @@ function installWebviewPolicy( window ) {
 		};
 		const guardNavigation = ( event, url ) => {
 
-			if ( isAllowedBilibiliVideo( url ) ) return;
+			const allowed = activeGuestPlatform === 'youtube'
+				? isAllowedYouTubeVideo( url )
+				: activeGuestPlatform === 'bilibili' && isAllowedBilibiliVideo( url );
+			if ( allowed ) return;
 			event.preventDefault();
-			if ( isBilibiliHost( url ) ) reportInvalidVideo( url );
+			if ( activeGuestPlatform === 'bilibili' && isBilibiliHost( url ) ) reportInvalidVideo( url );
 
 		};
 		guest.on( 'will-navigate', guardNavigation );
@@ -261,8 +391,8 @@ function installWebviewPolicy( window ) {
 
 async function disableBilibiliDanmaku() {
 
-	if ( ! bilibiliGuest || bilibiliGuest.isDestroyed() ) return { ok: false };
-	return bilibiliGuest.executeJavaScript( `(() => {
+	if ( activeGuestPlatform !== 'bilibili' || ! videoGuest || videoGuest.isDestroyed() ) return { ok: false };
+	return videoGuest.executeJavaScript( `(() => {
 		const player = window.player;
 		let apiClosed = false;
 		try {
@@ -278,8 +408,8 @@ async function disableBilibiliDanmaku() {
 
 async function setBilibiliMuted( muted ) {
 
-	if ( ! bilibiliGuest || bilibiliGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
-	return bilibiliGuest.executeJavaScript( `(() => {
+	if ( activeGuestPlatform !== 'bilibili' || ! videoGuest || videoGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
+	return videoGuest.executeJavaScript( `(() => {
 		const player = window.player;
 		if ( ! player || typeof player.setMuted !== 'function' ) return { ok: false, error: 'B站播放器没有可用静音接口' };
 		player.setMuted(${ Boolean( muted ) });
@@ -291,8 +421,8 @@ async function setBilibiliMuted( muted ) {
 async function setBilibiliVolume( volume ) {
 
 	const normalized = Math.max( 0, Math.min( 1, Number( volume ) || 0 ) );
-	if ( ! bilibiliGuest || bilibiliGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
-	return bilibiliGuest.executeJavaScript( `(() => {
+	if ( activeGuestPlatform !== 'bilibili' || ! videoGuest || videoGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
+	return videoGuest.executeJavaScript( `(() => {
 		const player = window.player;
 		if ( ! player || typeof player.setVolume !== 'function' ) return { ok: false, error: 'B站播放器没有可用音量接口' };
 		player.setVolume(${ normalized });
@@ -311,20 +441,24 @@ async function applyBilibiliQuality( qn ) {
 	if ( ! Number.isInteger( qn ) || ! [ 0, 16, 32, 64, 80 ].includes( qn ) ) {
 		throw new Error( '不支持的 B站清晰度' );
 	}
-	if ( ! bilibiliGuest || bilibiliGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
-	return bilibiliGuest.executeJavaScript( `(async () => {
+	if ( activeGuestPlatform !== 'bilibili' || ! videoGuest || videoGuest.isDestroyed() ) return { ok: false, error: 'B站播放器尚未加载' };
+	return videoGuest.executeJavaScript( `(async () => {
 		const requested = ${ qn };
 		const wait = milliseconds => new Promise( resolveWait => setTimeout( resolveWait, milliseconds ) );
 		const player = window.player;
-		if ( ! player ) return { ok: false, requested, error: 'B站播放器尚未就绪' };
 		const snapshot = () => {
 			let quality = null;
-			try { quality = typeof player.getQuality === 'function' ? Number( player.getQuality() ) : null; } catch {}
+			try { quality = typeof player?.getQuality === 'function' ? Number( player.getQuality() ) : null; } catch {}
 			const active = document.querySelector( '.bpx-player-ctrl-quality-menu-item.bpx-state-active, .bpx-player-ctrl-quality-menu-item[aria-checked="true"]' );
+			const activeQn = Number.isFinite( Number( active?.dataset.value ) ) ? Number( active.dataset.value ) : null;
+			const media = player?.mediaElement
+				|| [ ...document.querySelectorAll( 'video' ) ].sort( ( a, b ) => b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight )[ 0 ]
+				|| null;
 			return {
-				quality: Number.isFinite( quality ) ? quality : null,
-				activeQn: Number.isFinite( Number( active?.dataset.value ) ) ? Number( active.dataset.value ) : null,
-				height: Number( player.mediaElement?.videoHeight ) || 0,
+				quality: Number.isFinite( quality ) ? quality : activeQn,
+				activeQn,
+				width: Number( media?.videoWidth ) || 0,
+				height: Number( media?.videoHeight ) || 0,
 			};
 		};
 		const selected = state => state.quality === requested || state.activeQn === requested;
@@ -368,6 +502,104 @@ function setBilibiliQuality( qn ) {
 		: { ok: false, superseded: true, error: '清晰度请求已被更新' } );
 	qualityQueue = request.catch( () => {} );
 	return request;
+
+}
+
+function youtubeGuestAvailable() {
+
+	return activeGuestPlatform === 'youtube' && videoGuest && ! videoGuest.isDestroyed();
+
+}
+
+async function getYouTubeQualityState() {
+
+	if ( ! youtubeGuestAvailable() ) return { ok: false, levels: [], quality: null, label: '', error: 'YouTube 播放器尚未加载' };
+	return videoGuest.executeJavaScript( `(() => {
+		const player = document.getElementById( 'movie_player' ) || window.player;
+		if ( ! player ) return { ok: false, levels: [], quality: null, label: '', error: 'YouTube 播放器尚未就绪' };
+		const levels = typeof player.getAvailableQualityLevels === 'function'
+			? player.getAvailableQualityLevels().filter( value => typeof value === 'string' )
+			: [];
+		const quality = typeof player.getPlaybackQuality === 'function' ? player.getPlaybackQuality() : null;
+		const label = typeof player.getPlaybackQualityLabel === 'function' ? player.getPlaybackQualityLabel() : '';
+		return { ok: true, levels, quality, label };
+	})()` );
+
+}
+
+async function setYouTubeQuality( level ) {
+
+	if ( ! youtubeGuestAvailable() ) return { ok: false, error: 'YouTube 播放器尚未加载' };
+	if ( ! YOUTUBE_QUALITY_LEVELS.has( level ) ) return { ok: false, error: '不支持的 YouTube 清晰度' };
+	const expectedLabel = YOUTUBE_QUALITY_LABELS[ level ] || '';
+	return videoGuest.executeJavaScript( `(async () => {
+		const requested = ${ JSON.stringify( level ) };
+		const expectedLabel = ${ JSON.stringify( expectedLabel.toLowerCase() ) };
+		const wait = milliseconds => new Promise( resolveWait => setTimeout( resolveWait, milliseconds ) );
+		const player = document.getElementById( 'movie_player' ) || window.player;
+		if ( ! player ) return { ok: false, error: 'YouTube 播放器尚未就绪' };
+		const snapshot = () => {
+			let levels = [];
+			let quality = null;
+			let label = '';
+			try {
+				levels = typeof player.getAvailableQualityLevels === 'function' ? player.getAvailableQualityLevels() : [];
+			} catch {}
+			try {
+				quality = typeof player.getPlaybackQuality === 'function' ? player.getPlaybackQuality() : null;
+			} catch {}
+			try {
+				label = typeof player.getPlaybackQualityLabel === 'function' ? player.getPlaybackQualityLabel() : '';
+			} catch {}
+			return { levels: Array.isArray( levels ) ? levels : [], quality, label: String( label || '' ) };
+		};
+		const matches = state => requested !== 'auto'
+			&& ( state.quality === requested
+			|| String( state.label || '' ).toLowerCase() === expectedLabel );
+		const initial = snapshot();
+		if ( requested !== 'auto' && ! initial.levels.includes( requested ) ) {
+			return { ok: false, requested, error: '当前视频不提供该清晰度', initial };
+		}
+		if ( matches( initial ) ) return { ok: true, requested, initial, final: initial };
+		try { player.setPlaybackQualityRange?.( requested, requested ); } catch {}
+		try { player.setPlaybackQuality?.( requested ); } catch {}
+		await wait( 650 );
+		let final = snapshot();
+		if ( matches( final ) ) return { ok: true, requested, initial, final, apiApplied: true };
+		const menuItems = () => [ ...document.querySelectorAll( '[role="menuitem"]' ) ];
+		let qualityEntry = menuItems().find( element => /画质|quality/i.test( String( element.innerText || element.getAttribute?.( 'aria-label' ) || '' ) ) );
+		if ( ! qualityEntry && ! menuItems().some( element => String( element.innerText || '' ).trim().toLowerCase() === expectedLabel ) ) {
+			document.querySelector( '.player-settings-icon' )?.click();
+			await wait( 350 );
+			qualityEntry = menuItems().find( element => /画质|quality/i.test( String( element.innerText || element.getAttribute?.( 'aria-label' ) || '' ) ) );
+			qualityEntry?.click();
+			await wait( 350 );
+		}
+		const target = menuItems().find( element => String( element.innerText || '' ).trim().toLowerCase() === expectedLabel )
+			|| ( requested === 'auto' ? menuItems().find( element => /自动|auto/i.test( String( element.innerText || '' ) ) ) : null );
+		target?.click();
+		if ( ! target ) return { ok: false, requested, initial, final, error: 'YouTube 画质菜单中没有该档位' };
+		await wait( 120 );
+		document.dispatchEvent( new KeyboardEvent( 'keydown', {
+			key: 'Escape',
+			code: 'Escape',
+			keyCode: 27,
+			which: 27,
+			bubbles: true,
+			cancelable: true,
+		} ) );
+		const closeButton = [ ...document.querySelectorAll( 'button' ] )
+			.find( element => /^(?:关闭|close)$/i.test( String( element.getAttribute( 'aria-label' ) || element.innerText || '' ).trim() ) );
+		closeButton?.click();
+		await wait( 100 );
+		if ( requested === 'auto' ) return { ok: true, requested, initial, final: snapshot(), menuApplied: true };
+		for ( let attempt = 0; attempt < 12; attempt ++ ) {
+			await wait( 250 );
+			final = snapshot();
+			if ( matches( final ) ) return { ok: true, requested, initial, final, menuApplied: true };
+		}
+		return { ok: false, requested, initial, final, menuApplied: true, error: '播放器没有确认清晰度切换' };
+	})()` );
 
 }
 
@@ -689,7 +921,9 @@ function createMainWindow( rendererUrl ) {
 
 	} );
 	window.webContents.on( 'did-finish-load', sendInputLockState );
-	void window.loadURL( rendererUrl );
+	const loadUrl = new URL( rendererUrl );
+	if ( smokeTest ) loadUrl.searchParams.set( 'smoke-test', '1' );
+	void window.loadURL( loadUrl.href );
 	if ( smokeTest ) {
 
 		const timeout = setTimeout( () => {
@@ -725,6 +959,31 @@ function createMainWindow( rendererUrl ) {
 					await new Promise( resolveWait => setTimeout( resolveWait, 100 ) );
 
 				}
+				const miniClick = await window.webContents.executeJavaScript( `(async () => {
+					const tv = window.__anchorTv;
+					const frame = document.querySelector('webview');
+					const beforeSrc = frame?.getAttribute('src') || '';
+					tv.el.querySelector('.gm-bili-mini-logo')?.click();
+					for (let attempt = 0; attempt < 20 && !tv.playbackState.paused; attempt ++) {
+						await new Promise(resolveWait => setTimeout(resolveWait, 100));
+					}
+					const menu = document.querySelector('.anchor-tv-video-list');
+					const result = {
+						expanded: !tv.el.classList.contains('is-mini'),
+						listOpen: Boolean(menu && !menu.hidden),
+						beforeSrc,
+						afterSrc: document.querySelector('webview')?.getAttribute('src') || '',
+						paused: tv.playbackState.paused,
+						autoplay: tv._autoplay,
+					};
+					if (menu && !menu.hidden) document.querySelector('.anchor-tv-picker-button')?.click();
+					tv._mini = true;
+					tv.el.classList.add('is-mini');
+					tv.host.classList.add('has-bilibili-mini');
+					tv._emitDisplayState();
+					await new Promise(resolveWait => setTimeout(resolveWait, 100));
+					return result;
+				})()` );
 				const miniMove = await window.webContents.executeJavaScript( `(async () => {
 					const beforeX = window.screenX;
 					const beforeY = window.screenY;
@@ -769,8 +1028,9 @@ function createMainWindow( rendererUrl ) {
 					await new Promise(resolveWait => setTimeout(resolveWait, 250));
 					const initialWidth = window.innerWidth;
 					const initialHeight = window.innerHeight;
+					const resizeDelta = -120;
 					window.anchorTv.beginWindowResize('right', 1000);
-					window.anchorTv.updateWindowResize(1120);
+					window.anchorTv.updateWindowResize(1000 + resizeDelta);
 					window.anchorTv.endWindowResize();
 					await new Promise(resolveWait => setTimeout(resolveWait, 120));
 					const resizedWidth = window.innerWidth;
@@ -810,13 +1070,34 @@ function createMainWindow( rendererUrl ) {
 					const rightResize = document.querySelector('.anchor-tv-resize-handle.is-right');
 					const curtain = document.querySelector('.gm-bili-curtain');
 					const curtainHandle = document.querySelector('.gm-bili-curtain-handle');
+					const title = document.querySelector('.gm-bili-title');
+					const volumeSlider = document.querySelector('.gm-bili-volume-slider');
+					const volumeValue = document.querySelector('.gm-bili-volume-value');
 					const tvRect = tv.el.querySelector('.gm-bili-tv').getBoundingClientRect();
 					const dragRect = dragRegion?.getBoundingClientRect();
 					const curtainRect = curtain?.getBoundingClientRect();
+					const dragAlignsPlayerTop = Boolean( dragRect && Math.abs( dragRect.bottom - tvRect.top ) <= 1 );
 					const dragStyle = dragRegion ? getComputedStyle(dragRegion) : null;
+					const curtainStyle = curtain ? getComputedStyle(curtain) : null;
+					const titleStyle = title ? getComputedStyle(title) : null;
 					const leftResizeStyle = leftResize ? getComputedStyle(leftResize) : null;
 					const rightResizeStyle = rightResize ? getComputedStyle(rightResize) : null;
 					const tvStyle = getComputedStyle(tv.el.querySelector('.gm-bili-tv'));
+					const glintStyle = getComputedStyle(tv.el.querySelector('.gm-bili-glint'));
+					const unitPx = Number.parseFloat(tvStyle.getPropertyValue('--tw-u')) || 1;
+					const tvBorderRadius = Number.parseFloat(tvStyle.borderTopLeftRadius) || 0;
+					const expectedBorderRadius = Math.abs(tvBorderRadius - 9 * unitPx) <= 1;
+					tv.setCurtainHeight(0);
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					const topCurtainElement = document.elementFromPoint(tvRect.left + tvRect.width / 2, tvRect.top + 1);
+					const topCurtainCursor = topCurtainElement ? getComputedStyle(topCurtainElement).cursor : '';
+					const topCurtainBorderColor = topCurtainElement ? getComputedStyle(topCurtainElement).borderTopColor : '';
+					const topCurtainBorderWidth = topCurtainElement ? getComputedStyle(topCurtainElement).borderTopWidth : '';
+					const topCurtainTag = topCurtainElement?.tagName || '';
+					const topCurtainClass = String(topCurtainElement?.className || '');
+					const collapsedDragAppRegion = dragRegion ? getComputedStyle(dragRegion).getPropertyValue('-webkit-app-region').trim() : '';
+					tv.setCurtainHeight(9);
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const controls = document.querySelector('.gm-bili-controls');
 					if (controls) {
 						controls.style.opacity = '1';
@@ -825,6 +1106,13 @@ function createMainWindow( rendererUrl ) {
 						controls.style.transform = 'translateY(0)';
 						controls.style.transition = 'none';
 					}
+					tv._playback.volume = 0.65;
+					tv._playback.muted = true;
+					tv._syncPlaybackControls();
+					const mutedVolumeSlider = volumeSlider?.value || '';
+					const mutedVolumeText = volumeValue?.textContent || '';
+					tv._playback.muted = false;
+					tv._syncPlaybackControls();
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const pickerRect = picker?.getBoundingClientRect();
 					const hitAt = rect => rect ? document.elementFromPoint(
@@ -850,6 +1138,22 @@ function createMainWindow( rendererUrl ) {
 					tv._handleElectronMessage({ type: 'player-focus' });
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const listClosesOnPlayerClick = Boolean(menu?.hidden);
+					tv._handleElectronMessage({
+						type: 'state',
+						attached: false,
+						playbackId: tv._playbackId,
+						width: 1920,
+						height: 1040,
+						quality: 80,
+						currentTime: 0,
+						duration: 100,
+						paused: true,
+						muted: false,
+						volume: 1,
+					});
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					const cinematicQualityLabel = tv.qualityCurrent.textContent;
+					const cinematicQualitySelected = document.querySelector('[data-quality="80"]')?.classList.contains('is-current');
 					tv._handleElectronMessage({ type: 'context-menu', x: 300, y: 180 });
 					await new Promise(resolveWait => setTimeout(resolveWait, 30));
 					const contextMenu = document.querySelector('.anchor-tv-context-menu');
@@ -872,6 +1176,7 @@ function createMainWindow( rendererUrl ) {
 						initialHeight,
 						resizedWidth,
 						resizedHeight,
+						resizeDelta,
 						expectedHeight,
 						resizePreservedRatio: Math.abs(resizedHeight - expectedHeight) <= 1,
 						fullscreenWithoutClick,
@@ -880,13 +1185,28 @@ function createMainWindow( rendererUrl ) {
 						escapeExited,
 						removedShortcutsIgnored,
 						dragRatio: dragRect && tvRect.height ? dragRect.height / tvRect.height * 100 : 0,
+						dragAlignsPlayerTop,
 						dragAppRegion: dragStyle?.getPropertyValue('-webkit-app-region')?.trim() || '',
+						dragCursor: dragStyle?.cursor || '',
 						leftResizeCursor: leftResizeStyle?.cursor || '',
 						rightResizeCursor: rightResizeStyle?.cursor || '',
 						curtainRatio: curtainRect && tvRect.height ? curtainRect.height / tvRect.height * 100 : 0,
 						curtainHandle: Boolean(curtainHandle),
+						titleAboveCurtain: Number(titleStyle?.zIndex) > Number(curtainStyle?.zIndex),
+						mutedVolumeSlider,
+						mutedVolumeText,
+						topCurtainCursor,
+						topCurtainBorderColor,
+						topCurtainBorderWidth,
+						topCurtainTag,
+						topCurtainClass,
+						collapsedDragAppRegion,
 						filter: getComputedStyle(tv.el).filter,
 						tvBoxShadow: tvStyle.boxShadow,
+						tvBorderRadius,
+						expectedBorderRadius,
+						tvBackgroundColor: tvStyle.backgroundColor,
+						glintBoxShadow: glintStyle.boxShadow,
 						pickerDisplay: picker ? getComputedStyle(picker).display : '',
 						videoItems: document.querySelectorAll('.anchor-tv-video-list-item').length,
 						settingsButtonAbsent: document.querySelector('.anchor-tv-settings-button') === null,
@@ -900,6 +1220,8 @@ function createMainWindow( rendererUrl ) {
 						menuClickable,
 						listClosesOnTvClick,
 						listClosesOnPlayerClick,
+						cinematicQualityLabel,
+						cinematicQualitySelected,
 						contextMenuOpen,
 						contextMenuLabel,
 						contextMenuLocked,
@@ -913,6 +1235,16 @@ function createMainWindow( rendererUrl ) {
 					&& Math.abs( miniMove.afterY - miniMove.beforeY - 12 ) <= 1;
 				expanded.miniMoveKeptSize = miniMove.width === miniMove.beforeWidth
 					&& miniMove.height === miniMove.beforeHeight;
+				expanded.miniClickExpanded = miniClick.expanded;
+				expanded.miniClickListOpen = miniClick.listOpen;
+				expanded.miniClickBeforeSrc = miniClick.beforeSrc;
+				expanded.miniClickAfterSrc = miniClick.afterSrc;
+				expanded.miniClickPaused = miniClick.paused;
+				expanded.miniClickAutoplay = miniClick.autoplay;
+				expanded.miniClickAvoidedDefaultPlayback = miniClick.beforeSrc === 'about:blank'
+					&& miniClick.afterSrc !== 'about:blank'
+					&& miniClick.paused
+					&& miniClick.autoplay === false;
 				expanded.launchMini = { x: miniMove.beforeX, y: miniMove.beforeY };
 				expanded.persistedMini = persistedMini;
 				await windowState.flush();
@@ -970,24 +1302,35 @@ function createMainWindow( rendererUrl ) {
 					&& state.logoWidth > 50 && state.logoHeight > 50
 					&& state.logoTransform === 'none'
 					&& expanded.width > 400 && expanded.pickerDisplay !== 'none'
-					&& expanded.resizedWidth > expanded.initialWidth
+					&& Math.abs( expanded.resizedWidth - expanded.initialWidth ) >= 80
 					&& expanded.resizePreservedRatio
 					&& expanded.miniMoved && expanded.miniMoveKeptSize
+					&& expanded.miniClickExpanded && ! expanded.miniClickListOpen
+					&& expanded.miniClickAvoidedDefaultPlayback
 					&& persistedMini?.x === miniMove.afterX && persistedMini?.y === miniMove.afterY
 					&& persistedExpanded?.width === expanded.resizedWidth
 					&& !expanded.fullscreenWithoutClick
 					&& expanded.ctrlHEntered && expanded.ctrlHExited && expanded.escapeExited
 					&& expanded.removedShortcutsIgnored
-					&& Math.abs(expanded.dragRatio - 9) < 0.5 && expanded.dragAppRegion === 'drag'
+					&& expanded.dragAlignsPlayerTop && expanded.dragAppRegion === 'drag'
+					&& expanded.dragCursor === 'grab'
 					&& expanded.leftResizeCursor === 'ew-resize' && expanded.rightResizeCursor === 'ew-resize'
-					&& expanded.curtainRatio > 8 && expanded.curtainHandle
+					&& expanded.curtainRatio < 0.5 && expanded.curtainHandle
+					&& expanded.titleAboveCurtain
+					&& expanded.mutedVolumeSlider === '0' && expanded.mutedVolumeText === '0'
+					&& expanded.topCurtainCursor === 'ns-resize'
+					&& expanded.collapsedDragAppRegion === 'drag'
+					&& expanded.topCurtainBorderWidth === '0px'
 					&& expanded.filter === 'none' && expanded.tvBoxShadow === 'none'
+					&& expanded.expectedBorderRadius && expanded.glintBoxShadow === 'none'
+					&& expanded.tvBackgroundColor === 'rgba(0, 0, 0, 0)'
 					&& expanded.videoItems > 0
 					&& expanded.settingsButtonAbsent && expanded.settingsPanelAbsent
 					&& expanded.afterFullscreen && expanded.pickerIcon
 					&& expanded.pickerHitTarget
 					&& expanded.pickerOpen && expanded.menuClickable
 					&& expanded.listClosesOnTvClick && expanded.listClosesOnPlayerClick
+					&& expanded.cinematicQualityLabel === '1080P' && expanded.cinematicQualitySelected
 					&& inputLockShortcut && lockedByShortcutTarget && ! unlockedByShortcutTarget
 					&& inputLockedView.classApplied && inputLockedView.menuHidden
 					&& inputLockedView.pickerExpanded === 'false'
@@ -1143,6 +1486,11 @@ async function quitAnchorTv() {
 	isQuitting = true;
 	shutdownPromise = ( async () => {
 
+		if ( mainWindow && ! mainWindow.isDestroyed() ) {
+
+			await mainWindow.webContents.executeJavaScript( 'window.__anchorTvFlushPlayback?.()' ).catch( () => {} );
+
+		}
 		if ( anchorX !== null && anchorY !== null ) {
 
 			await saveWindowState();
@@ -1215,6 +1563,8 @@ function createDesktopShortcut( shortcutPath = join( app.getPath( 'desktop' ), '
 ipcMain.handle( 'tidewater-bilibili:login-status', () => hasBilibiliLogin() );
 ipcMain.handle( 'tidewater-bilibili:open-login', () => openBilibiliLogin() );
 ipcMain.handle( 'tidewater-bilibili:set-quality', ( _event, qn ) => setBilibiliQuality( Number( qn ) ) );
+ipcMain.handle( 'anchor-tv:youtube-quality-state', () => getYouTubeQualityState() );
+ipcMain.handle( 'anchor-tv:youtube-set-quality', ( _event, level ) => setYouTubeQuality( String( level || '' ) ) );
 ipcMain.handle( 'tidewater-bilibili:disable-danmaku', () => disableBilibiliDanmaku() );
 ipcMain.handle( 'tidewater-bilibili:set-muted', ( _event, muted ) => setBilibiliMuted( Boolean( muted ) ) );
 ipcMain.handle( 'tidewater-bilibili:set-volume', ( _event, volume ) => setBilibiliVolume( Number( volume ) ) );
@@ -1369,6 +1719,7 @@ if ( ! hasSingleInstanceLock ) {
 
 		app.setAppUserModelId( 'com.anchor.tv' );
 		configureBilibiliSession();
+		await configureYouTubeSession();
 		await mkdir( app.getPath( 'userData' ), { recursive: true } );
 		const savedWindowPosition = await windowState.load();
 		if ( savedWindowPosition ) {

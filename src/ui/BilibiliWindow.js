@@ -1,4 +1,13 @@
-import { bilibiliDefaultSource, bilibiliSortValue, EMPTY_BILIBILI_CONFIG, findBilibiliVideoSource, stableBilibiliSort } from './BilibiliConfig.js';
+import {
+	bilibiliDefaultSource,
+	bilibiliSortValue,
+	EMPTY_BILIBILI_CONFIG,
+	findBilibiliVideoSource,
+	normalizeVideoPlatform,
+	stableBilibiliSort,
+	youtubePlaylistId,
+	youtubeVideoId,
+} from './BilibiliConfig.js';
 
 const FALLBACK_BVID = 'BV1EZM96kEoa';
 const BVID_RE = /BV[0-9A-Za-z]+/;
@@ -6,8 +15,27 @@ const ELECTRON_EVENT_CHANNEL = 'tidewater-bilibili:event';
 const ELECTRON_COMMAND_CHANNEL = 'tidewater-bilibili:command';
 const VIDEO_TITLE_MAX_LENGTH = 120;
 const MAX_WIDTH_TIER = 4;
+const YOUTUBE_QUALITY_LEVELS = [
+	{ value: 'highres', label: '4320P' },
+	{ value: 'hd2160', label: '2160P' },
+	{ value: 'hd1440', label: '1440P' },
+	{ value: 'hd1080', label: '1080P' },
+	{ value: 'hd720', label: '720P' },
+	{ value: 'large', label: '480P' },
+	{ value: 'medium', label: '360P' },
+	{ value: 'small', label: '240P' },
+	{ value: 'tiny', label: '144P' },
+	{ value: 'auto', label: '自动' },
+];
 
 const metadataCache = new Map();
+const youtubePlaylistMetadataCache = new Map();
+
+function youtubeQualityLabelFromLevel( value ) {
+
+	return YOUTUBE_QUALITY_LEVELS.find( ( item ) => item.value === value )?.label || String( value || '--' ).toUpperCase();
+
+}
 
 export function normalizeBilibiliVideoTitle( value ) {
 
@@ -57,6 +85,30 @@ export function bilibiliVideoPageUrl( bvid = FALLBACK_BVID, page = 1, { startSec
 
 }
 
+export function youtubeEmbedUrl( videoId = '', { playlistId = '', autoplay = false, startSeconds = 0, origin = '' } = {} ) {
+
+	const selectedVideoId = youtubeVideoId( videoId );
+	const selectedPlaylistId = youtubePlaylistId( playlistId );
+	const path = selectedVideoId ? `/embed/${ encodeURIComponent( selectedVideoId ) }` : '/embed/videoseries';
+	const url = new URL( path, 'https://www.youtube.com' );
+	if ( ! selectedVideoId && selectedPlaylistId ) url.searchParams.set( 'list', selectedPlaylistId );
+	url.searchParams.set( 'autoplay', autoplay ? '1' : '0' );
+	url.searchParams.set( 'playsinline', '1' );
+	url.searchParams.set( 'rel', '0' );
+	url.searchParams.set( 'modestbranding', '1' );
+	url.searchParams.set( 'iv_load_policy', '3' );
+	const selectedOrigin = String( origin || globalThis.location?.origin || '' );
+	if ( /^https?:\/\/[^/]+$/i.test( selectedOrigin ) ) {
+
+		url.searchParams.set( 'origin', selectedOrigin );
+		url.searchParams.set( 'widget_referrer', selectedOrigin );
+
+	}
+	if ( startSeconds > 0 ) url.searchParams.set( 'start', String( Math.floor( startSeconds ) ) );
+	return url.href;
+
+}
+
 function formatPlaybackTime( value, showHours = false ) {
 
 	if ( ! Number.isFinite( value ) || value < 0 ) return '--:--';
@@ -70,20 +122,23 @@ function formatPlaybackTime( value, showHours = false ) {
 
 }
 
-function qualityLabelFromHeight( value ) {
+export function bilibiliQualityLabelFromDimensions( widthValue, heightValue ) {
 
-	const height = Number( value );
-	if ( ! Number.isFinite( height ) || height <= 0 ) return '--';
-	if ( height >= 2160 ) return '4K';
-	if ( height >= 1440 ) return '2K';
-	if ( height >= 1080 ) return '1080P';
-	if ( height >= 720 ) return '720P';
-	if ( height >= 480 ) return '480P';
+	const width = Number( widthValue );
+	const height = Number( heightValue );
+	const hasWidth = Number.isFinite( width ) && width > 0;
+	const hasHeight = Number.isFinite( height ) && height > 0;
+	if ( ! hasWidth && ! hasHeight ) return '--';
+	if ( width >= 3840 || height >= 2160 ) return '4K';
+	if ( width >= 2560 || height >= 1440 ) return '2K';
+	if ( width >= 1920 || height >= 1080 ) return '1080P';
+	if ( width >= 1280 || height >= 720 ) return '720P';
+	if ( width >= 854 || height >= 480 ) return '480P';
 	return '360P';
 
 }
 
-function qualityLabelFromQuality( value ) {
+export function bilibiliQualityLabelFromQuality( value ) {
 
 	const qn = Number( value );
 	if ( qn >= 80 ) return '1080P';
@@ -91,6 +146,40 @@ function qualityLabelFromQuality( value ) {
 	if ( qn >= 32 ) return '480P';
 	if ( qn >= 16 ) return '360P';
 	return '--';
+
+}
+
+export function bilibiliQualityFromDimensions( widthValue, heightValue ) {
+
+	const label = bilibiliQualityLabelFromDimensions( widthValue, heightValue );
+	if ( label === '4K' || label === '2K' ) return 80;
+	if ( label === '1080P' ) return 80;
+	if ( label === '720P' ) return 64;
+	if ( label === '480P' ) return 32;
+	if ( label === '360P' ) return 16;
+	return null;
+
+}
+
+export function bilibiliResolvedQuality(
+	reportedQuality,
+	activeQn,
+	widthValue,
+	heightValue,
+	requestedQuality,
+) {
+
+	for ( const candidate of [ reportedQuality, activeQn ] ) {
+
+		if ( candidate === null || candidate === undefined || candidate === '' ) continue;
+		const value = Number( candidate );
+		if ( Number.isFinite( value ) && value > 0 ) return value;
+
+	}
+	const dimensionsQuality = bilibiliQualityFromDimensions( widthValue, heightValue );
+	if ( Number.isFinite( dimensionsQuality ) && dimensionsQuality > 0 ) return dimensionsQuality;
+	const requested = Number( requestedQuality );
+	return Number.isFinite( requested ) && requested >= 0 ? requested : null;
 
 }
 
@@ -129,7 +218,7 @@ function normalizeParts( parts = [] ) {
 
 }
 
-function normalizeItems( items, fallbackBvid, fallbackSort ) {
+function normalizeBilibiliItems( items, fallbackBvid, fallbackSort ) {
 
 	const result = [];
 	for ( let i = 0; i < items.length; i ++ ) {
@@ -154,20 +243,99 @@ function normalizeItems( items, fallbackBvid, fallbackSort ) {
 
 }
 
+function normalizeYouTubeItems( items, source, fallbackPlaylistId ) {
+
+	const result = [];
+	for ( let i = 0; i < items.length; i ++ ) {
+
+		const raw = items[ i ] || {};
+		const value = typeof raw === 'string' ? { title: raw } : raw;
+		const videoId = youtubeVideoId( value.videoId || value.url || '' ) || '';
+		const playlistId = youtubePlaylistId( value.playlistId || value.url || '' ) || fallbackPlaylistId || '';
+		if ( ! videoId && ! playlistId ) continue;
+		result.push( {
+			platform: 'youtube',
+			videoId,
+			playlistId,
+			page: i + 1,
+			title: String( value.title || value.part || '' ).trim(),
+			durationSeconds: Number( value.durationSeconds ?? value.duration ) || 0,
+			startSeconds: parseMediaTime( value.startSeconds ?? value.start ) ?? 0,
+			endSeconds: parseMediaTime( value.endSeconds ?? value.end ),
+			sort: bilibiliSortValue( value.sort, source.sort ),
+		} );
+
+	}
+	return result;
+
+}
+
+export function videoSourceKey( source, fallback = '' ) {
+
+	return String( source?.url || source?.id || source?.bvid || source?.videoId || source?.playlistId || fallback );
+
+}
+
 function normalizeSource( input, sources, defaultSource ) {
 
 	const source = typeof input === 'string'
 		? findBilibiliVideoSource( input, sources )
 		: input || defaultSource || sources[ 0 ] || { url: FALLBACK_BVID };
+	const platform = normalizeVideoPlatform( source.platform ) || 'bilibili';
+	if ( platform === 'youtube' ) {
+
+		const playlistId = youtubePlaylistId( source.playlistId || source.url || '' ) || '';
+		const videoId = youtubeVideoId( source.videoId || source.url || '' ) || '';
+		const configured = Array.isArray( source.items ) && source.items.length
+			? normalizeYouTubeItems( source.items, source, playlistId )
+			: [];
+		const autoItems = configured.length === 0;
+		const items = autoItems
+			? [ {
+				platform,
+				videoId,
+				playlistId,
+				page: 1,
+				title: source.title || '',
+				durationSeconds: 0,
+				startSeconds: parseMediaTime( source.startSeconds ?? source.start ) ?? 0,
+				endSeconds: parseMediaTime( source.endSeconds ?? source.end ),
+				sort: bilibiliSortValue( source.sort ),
+			} ]
+			: stableBilibiliSort( configured, ( item ) => item.sort );
+		let startIndex = Number.isSafeInteger( Number( source.startIndex ) ) ? Number( source.startIndex ) : null;
+		if ( startIndex === null ) {
+
+			const match = videoId ? items.findIndex( ( item ) => item.videoId === videoId ) : -1;
+			startIndex = match >= 0 ? match : 0;
+
+		}
+		startIndex = Math.min( items.length - 1, Math.max( 0, startIndex ) );
+		return {
+			id: source.id || videoId || playlistId || source.url || '',
+			title: source.title || '',
+			url: source.url || videoId || playlistId || '',
+			platform,
+			videoId,
+			playlistId,
+			startPage: 1,
+			parts: new Map(),
+			items,
+			startIndex,
+			autoItems: autoItems && Boolean( playlistId ),
+			totalPages: items.length,
+		};
+
+	}
 	const selectorPage = typeof input === 'string' ? pageFromUrl( input ) : null;
 	const bvid = source.bvid || source.url?.match?.( BVID_RE )?.[ 0 ] || String( source.url || '' ).match( BVID_RE )?.[ 0 ] || FALLBACK_BVID;
 	const parts = normalizeParts( source.parts );
 	const requestedPage = selectorPage ?? pageFromUrl( source.url ) ?? Number( source.startPage ) ?? 1;
 	const startPage = Math.max( 1, Number.isSafeInteger( requestedPage ) ? requestedPage : 1 );
 	const configured = Array.isArray( source.items ) && source.items.length
-		? normalizeItems( source.items, bvid, source.sort )
+		? normalizeBilibiliItems( source.items, bvid, source.sort )
 		: parts.size
-			? normalizeItems( [ ...parts ].map( ( [ page, part ] ) => ( { bvid, page, title: part.title } ) ), bvid, source.sort )
+			? normalizeBilibiliItems( [ ...parts ].map( ( [ page, part ] ) => ( { bvid, page, title: part.title } ) ), bvid, source.sort )
 			: [];
 	const autoItems = configured.length === 0;
 	const items = autoItems
@@ -195,6 +363,7 @@ function normalizeSource( input, sources, defaultSource ) {
 		id: source.id || bvid,
 		title: source.title || '',
 		url: source.url || bvid,
+		platform: 'bilibili',
 		bvid,
 		startPage,
 		parts: titleByPart,
@@ -212,35 +381,58 @@ export function bilibiliVideoPlaylist( sources = [] ) {
 	for ( let sourceIndex = 0; sourceIndex < sources.length; sourceIndex ++ ) {
 
 		const source = sources[ sourceIndex ];
-		const sourceBvid = source.bvid || source.url?.match( BVID_RE )?.[ 0 ] || FALLBACK_BVID;
+		if ( source.display === false ) continue;
+		const platform = normalizeVideoPlatform( source.platform ) || 'bilibili';
+		const sourceBvid = platform === 'bilibili'
+			? source.bvid || source.url?.match( BVID_RE )?.[ 0 ] || FALLBACK_BVID
+			: '';
+		const sourceVideoId = platform === 'youtube' ? youtubeVideoId( source.videoId || source.url || '' ) || '' : '';
+		const sourcePlaylistId = platform === 'youtube' ? youtubePlaylistId( source.playlistId || source.url || '' ) || '' : '';
 		const sourceItems = source.items?.length
 			? source.items
-			: source.parts?.length
+			: platform === 'bilibili' && source.parts?.length
 				? source.parts
 				: [ {
+					platform,
 					bvid: sourceBvid,
+					videoId: sourceVideoId,
+					playlistId: sourcePlaylistId,
 					page: pageFromUrl( source.url ) ?? source.startPage ?? 1,
 					title: source.title || '',
 					start: source.startSeconds ?? source.start,
 					end: source.endSeconds ?? source.end,
 				} ];
 		const sortedItems = stableBilibiliSort( sourceItems, ( raw ) => bilibiliSortValue( raw?.sort, source.sort ) );
-		const sourceKey = source.id || sourceBvid || source.url || String( sourceIndex );
+		const sourceKey = videoSourceKey( source, String( sourceIndex ) );
 		for ( let itemIndex = 0; itemIndex < sortedItems.length; itemIndex ++ ) {
 
 			const raw = sortedItems[ itemIndex ];
 			const value = typeof raw === 'string' ? { title: raw } : raw || {};
-			const bvid = String( value.bvid || value.url || '' ).match( BVID_RE )?.[ 0 ] || sourceBvid;
+			if ( value.display === false ) continue;
+			const itemPlatform = value.platform === undefined ? platform : normalizeVideoPlatform( value.platform ) || platform;
+			const bvid = itemPlatform === 'bilibili'
+				? String( value.bvid || value.url || '' ).match( BVID_RE )?.[ 0 ] || sourceBvid
+				: '';
+			const videoId = itemPlatform === 'youtube'
+				? youtubeVideoId( value.videoId || value.url || '' ) || ''
+				: '';
+			const playlistId = itemPlatform === 'youtube'
+				? youtubePlaylistId( value.playlistId || value.url || '' ) || sourcePlaylistId
+				: '';
+			if ( itemPlatform === 'youtube' && ! videoId && ! playlistId ) continue;
 			const page = Math.max( 1, Number( value.page ?? value.p ?? source.startPage ) || 1 );
-			const title = String( value.title || value.part || source.title || bvid || `视频 ${ itemIndex + 1 }` );
+			const title = String( value.title || value.part || source.title || bvid || videoId || `视频 ${ itemIndex + 1 }` );
 			entries.push( {
 				source,
 				sourceIndex,
 				sourceBvid,
 				sourceKey,
+				platform: itemPlatform,
 				raw,
 				itemIndex,
 				bvid,
+				videoId,
+				playlistId,
 				page,
 				title,
 				sort: bilibiliSortValue( value.sort, source.sort ),
@@ -266,10 +458,14 @@ export class BilibiliWindow {
 		this.config = config;
 		this.sources = config.sources || [];
 		this.defaultSource = bilibiliDefaultSource( config );
+		this._platform = normalizeVideoPlatform( this.defaultSource?.platform ) || 'bilibili';
 		this.parts = new Map();
 		this.items = [];
 		this.playlist = bilibiliVideoPlaylist( this.sources );
 		this.itemIndex = 0;
+		this.bvid = '';
+		this.videoId = '';
+		this.playlistId = '';
 		this.page = 1;
 		this.totalPages = 1;
 		this._autoItems = false;
@@ -280,12 +476,13 @@ export class BilibiliWindow {
 		this._wide = false;
 		this._widthTier = 2;
 		this._curtainPointerId = null;
-		this._curtainHeightPercent = 9;
+		this._curtainHeightPercent = 0;
 		this._progressInteraction = null;
 		this._progressHoverRatio = null;
 		this._keyboardActive = false;
 		this._browserTvFullscreen = false;
 		this.onItemChange = null;
+		this.onPlaylistChange = null;
 		this.onVideoTitleChange = null;
 		this.onTvFullscreenChange = null;
 		this.onDisplayStateChange = null;
@@ -303,11 +500,25 @@ export class BilibiliWindow {
 		this._qualityRequestId = 0;
 		this._qualityStatusTimer = 0;
 		this._selectedQuality = null;
+		this._youtubeQualityState = null;
+		this._youtubeQualityRequestKey = null;
+		this._youtubeQualityPlaybackId = null;
+		this._youtubeQualityPreference = 'hd1080';
+		this._youtubeQualityTarget = null;
+		this._youtubeQualityAutoKey = null;
+		this._youtubeQualityAutoPending = false;
+		this._youtubeQualityAutoRetryAt = 0;
 		this._danmakuPlaybackId = null;
 		this._scrubbing = false;
 		this._scrubValue = null;
 		this._seekTarget = null;
 		this._seekTargetUntil = 0;
+		this._resumeStartSeconds = null;
+		this._resumePendingTarget = null;
+		this._pauseGuardUntil = 0;
+		this._pauseGuardTimer = 0;
+		this._pendingPlaybackIntent = null;
+		this._pendingSeekSeconds = null;
 		this._loggedIn = false;
 		this._preferredQuality = 80;
 		this._mutedOverride = null;
@@ -333,7 +544,7 @@ export class BilibiliWindow {
 		this.el.hidden = true;
 		this.el.tabIndex = - 1;
 		this.el.setAttribute( 'role', 'group' );
-		this.el.setAttribute( 'aria-label', '哔哩哔哩视频小窗' );
+		this.el.setAttribute( 'aria-label', '视频小窗' );
 		this.el.innerHTML = `
 			<span class="gm-bili-antenna is-left" aria-hidden="true"></span>
 			<span class="gm-bili-antenna is-right" aria-hidden="true"></span>
@@ -349,7 +560,7 @@ export class BilibiliWindow {
 					</div>
 					${ this._electron ? '' : `<iframe
 						class="gm-bili-frame"
-						aria-label="哔哩哔哩视频"
+						aria-label="视频"
 						allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
 						allowfullscreen
 						loading="eager"
@@ -357,7 +568,7 @@ export class BilibiliWindow {
 					></iframe>` }
 				</div>
 				<div class="gm-bili-curtain">
-					<div class="gm-bili-curtain-handle" role="slider" aria-label="视频幕帘高度" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="80" aria-valuenow="9" tabindex="-1"></div>
+					<div class="gm-bili-curtain-handle" role="slider" aria-label="视频幕帘高度" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="80" aria-valuenow="0" tabindex="-1"></div>
 				</div>
 				<div class="gm-bili-controls" aria-label="视频播放控制">
 					<input class="gm-bili-progress" type="range" min="0" max="1" step="0.1" value="0" tabindex="-1" aria-label="视频进度">
@@ -421,11 +632,12 @@ export class BilibiliWindow {
 			<img class="gm-bili-mini-logo" src="/images/ui/bilibili-tv.png" alt="哔哩哔哩小电视" draggable="false">`;
 
 		this.screen = this.el.querySelector( '.gm-bili-screen' );
-		this.iframe = this._electron ? this._createWebview() : this.el.querySelector( 'iframe' );
+		this.iframe = this._electron ? this._createWebview( this._platform ) : this.el.querySelector( 'iframe' );
 		if ( this._electron ) this.screen.append( this.iframe );
 		this.titleLabel = this.el.querySelector( '.gm-bili-title' );
 		this.curtain = this.el.querySelector( '.gm-bili-curtain' );
 		this.curtainHandle = this.el.querySelector( '.gm-bili-curtain-handle' );
+		this.setCurtainHeight( 0 );
 		this.previousButton = this.el.querySelector( '.is-previous' );
 		this.nextButton = this.el.querySelector( '.is-next' );
 		this._bindElectronControls();
@@ -517,15 +729,30 @@ export class BilibiliWindow {
 
 	}
 
-	_createWebview() {
+	_createWebview( platform = this._platform ) {
 
 		const frame = document.createElement( 'webview' );
 		frame.className = 'gm-bili-frame';
-		frame.setAttribute( 'partition', 'persist:tidewater-bilibili' );
+		frame.setAttribute( 'partition', platform === 'youtube' ? 'persist:anchor-tv-youtube' : 'persist:tidewater-bilibili' );
 		frame.setAttribute( 'webpreferences', 'contextIsolation=yes,sandbox=yes,nodeIntegration=no' );
+		frame.setAttribute( 'allow', 'autoplay; fullscreen; encrypted-media' );
 		frame.setAttribute( 'allowfullscreen', '' );
-		frame.setAttribute( 'aria-label', '哔哩哔哩原视频页' );
+		frame.setAttribute( 'referrerpolicy', 'strict-origin-when-cross-origin' );
+		frame.dataset.platform = platform;
+		frame.setAttribute( 'aria-label', platform === 'youtube' ? 'YouTube 视频' : '哔哩哔哩原视频页' );
 		return frame;
+
+	}
+
+	_setPlatformState( platform ) {
+
+		this._platform = normalizeVideoPlatform( platform ) || 'bilibili';
+		this.el.dataset.platform = this._platform;
+		this.el.classList.toggle( 'is-youtube', this._platform === 'youtube' );
+		this.el.classList.toggle( 'is-bilibili', this._platform === 'bilibili' );
+		if ( this._platform === 'youtube' ) this._setQualityMenuOpen( false );
+		if ( this.qualityMenu && this._bilibiliQualityTemplate ) this._renderQualityMenu();
+		return this._platform;
 
 	}
 
@@ -583,6 +810,7 @@ export class BilibiliWindow {
 		this._curtainHeightPercent = percent;
 		this.curtain.style.setProperty( '--gm-bili-curtain-height', `${ percent.toFixed( 2 )}%` );
 		this.curtainHandle.setAttribute( 'aria-valuenow', percent.toFixed( 1 ) );
+		this.el.classList.toggle( 'is-curtain-collapsed', percent <= 0.01 );
 		return percent;
 
 	}
@@ -603,6 +831,7 @@ export class BilibiliWindow {
 		this.qualityStatus = this.el.querySelector( '.gm-bili-quality-status' );
 		this.qualityMenu = this.el.querySelector( '.gm-bili-quality-menu' );
 		this.qualityItems = [ ...this.qualityMenu.querySelectorAll( '[data-quality]' ) ];
+		this._bilibiliQualityTemplate = this.qualityMenu.innerHTML;
 		this.volumeControl = this.el.querySelector( '.gm-bili-volume-control' );
 		this.volumeButton = this.el.querySelector( '.is-volume' );
 		this.volumeSlider = this.el.querySelector( '.gm-bili-volume-slider' );
@@ -610,7 +839,7 @@ export class BilibiliWindow {
 		this.fullscreenButton = this.el.querySelector( '.is-fullscreen' );
 		this.playButton.addEventListener( 'click', () => {
 
-			this._sendCommand( { type: this._playback.paused ? 'play' : 'pause' } );
+			this.togglePlayback();
 
 		} );
 		this._bindProgressInput( this.progress );
@@ -620,12 +849,20 @@ export class BilibiliWindow {
 		this.progress.addEventListener( 'pointermove', showProgressTooltip );
 		this.progress.addEventListener( 'pointerdown', showProgressTooltip );
 		this.progress.addEventListener( 'pointerleave', () => this._hideProgressTooltip() );
-		this.qualityButton.addEventListener( 'click', () => this._setQualityMenuOpen( this.qualityMenu.hidden ) );
-		for ( const item of this.qualityItems ) {
+		this.qualityButton.addEventListener( 'click', () => {
 
-			item.addEventListener( 'click', () => void this._chooseQuality( Number( item.dataset.quality ) ) );
+			if ( this._platform === 'youtube' ) void this._refreshYouTubeQualityState( { force: true } );
+			this._setQualityMenuOpen( this.qualityMenu.hidden );
 
-		}
+		} );
+		this.qualityMenu.addEventListener( 'click', ( event ) => {
+
+			const item = event.target?.closest?.( '[data-quality]' );
+			if ( ! item || item.disabled ) return;
+			const value = this._platform === 'youtube' ? item.dataset.quality : Number( item.dataset.quality );
+			void this._chooseQuality( value );
+
+		} );
 		this.volumeButton.addEventListener( 'click', () => {
 
 			void this._setElectronMuted( ! this._playback.muted );
@@ -747,7 +984,15 @@ export class BilibiliWindow {
 			this._scrubValue = null;
 			this._seekTarget = target;
 			this._seekTargetUntil = performance.now() + 1500;
-			this._sendCommand( { type: 'seek', time: target, allowAdvance: false } );
+			if ( ! this._sendCommand( { type: 'seek', time: target, allowAdvance: false } ) ) {
+
+				this._pendingSeekSeconds = target;
+
+			} else {
+
+				this._pendingSeekSeconds = null;
+
+			}
 
 		} );
 
@@ -827,7 +1072,15 @@ export class BilibiliWindow {
 		this._scrubValue = null;
 		this._seekTarget = target;
 		this._seekTargetUntil = performance.now() + 1500;
-		this._sendCommand( { type: 'seek', time: target, allowAdvance: false } );
+		if ( ! this._sendCommand( { type: 'seek', time: target, allowAdvance: false } ) ) {
+
+			this._pendingSeekSeconds = target;
+
+		} else {
+
+			this._pendingSeekSeconds = null;
+
+		}
 		this._syncPlaybackControls();
 		return true;
 
@@ -859,16 +1112,31 @@ export class BilibiliWindow {
 
 	togglePlayback() {
 
+		this._stopPauseGuard();
 		const paused = ! this._playback.paused;
-		if ( ! this._sendCommand( { type: paused ? 'pause' : 'play' } ) ) return false;
 		this._playback.paused = paused;
 		this._syncPlaybackControls();
+		if ( ! this._sendCommand( { type: paused ? 'pause' : 'play' } ) ) {
+
+			this._pendingPlaybackIntent = paused ? 'pause' : 'play';
+
+		} else {
+
+			this._pendingPlaybackIntent = null;
+
+		}
 		return true;
 
 	}
 
 	async _refreshLoginState() {
 
+		if ( this._platform === 'youtube' ) {
+
+			this._setLoginState( false );
+			return false;
+
+		}
 		try {
 
 			const loggedIn = await globalThis.tidewaterElectron?.getBilibiliLoginStatus?.();
@@ -940,16 +1208,25 @@ export class BilibiliWindow {
 		this.qualityControl.classList.toggle( 'is-switching', !! busy );
 		this.qualityButton.disabled = !! busy;
 		this.qualityButton.setAttribute( 'aria-busy', String( !! busy ) );
-		if ( busy ) this._setQualityStatus( announce ? `正在切换至 ${ qualityLabelFromQuality( qn ) }…` : '' );
+		if ( busy ) this._setQualityStatus( announce ? `正在切换至 ${ bilibiliQualityLabelFromQuality( qn ) }…` : '' );
 
 	}
 
 	_renderQualityMenu() {
 
 		if ( ! this.qualityItems ) return;
+		if ( this._platform === 'youtube' ) return this._renderYouTubeQualityMenu();
+		if ( this.qualityMenu.dataset.platform !== 'bilibili' && this._bilibiliQualityTemplate ) {
+
+			this.qualityMenu.innerHTML = this._bilibiliQualityTemplate;
+			this.qualityMenu.dataset.platform = 'bilibili';
+			this.qualityItems = [ ...this.qualityMenu.querySelectorAll( '[data-quality]' ) ];
+
+		}
+		const actualWidth = Number( this._playback.width ) || 0;
 		const actualHeight = Number( this._playback.height ) || 0;
 		const selectedQuality = Number.isFinite( this._selectedQuality )
-			? this._selectedQuality : actualHeight > 0 ? this._heightToQuality( actualHeight ) : null;
+			? this._selectedQuality : bilibiliQualityFromDimensions( actualWidth, actualHeight );
 		for ( const item of this.qualityItems ) {
 
 			const qn = Number( item.dataset.quality );
@@ -963,22 +1240,203 @@ export class BilibiliWindow {
 
 	}
 
-	_heightToQuality( height ) {
+	_renderYouTubeQualityMenu() {
 
-		if ( height >= 1080 ) return 80;
-		if ( height >= 720 ) return 64;
-		if ( height >= 480 ) return 32;
-		return 16;
+		const available = new Set( this._youtubeQualityState?.levels || [] );
+		const options = YOUTUBE_QUALITY_LEVELS.filter( ( item ) => item.value === 'auto' || ! available.size || available.has( item.value ) );
+		const selected = this._youtubeQualityTarget
+			|| this._youtubeQualityPreference
+			|| this._youtubeQualityState?.quality
+			|| 'auto';
+		const menuKey = `${ options.map( ( item ) => item.value ).join( '|' ) }:${ selected }`;
+		if ( this.qualityMenu.dataset.platform !== 'youtube' || this.qualityMenu.dataset.key !== menuKey ) {
+
+			const items = options.map( ( option ) => {
+
+				const button = document.createElement( 'button' );
+				button.type = 'button';
+				button.tabIndex = -1;
+				button.setAttribute( 'role', 'menuitem' );
+				button.dataset.quality = option.value;
+				const label = document.createElement( 'span' );
+				label.textContent = option.label;
+				button.append( label );
+				button.classList.toggle( 'is-current', option.value === selected );
+				return button;
+
+			} );
+			this.qualityMenu.replaceChildren( ...items );
+			this.qualityMenu.dataset.platform = 'youtube';
+			this.qualityMenu.dataset.key = menuKey;
+			this.qualityItems = items;
+
+		}
+		const currentLevel = this._youtubeQualityTarget || this._youtubeQualityPreference || this._youtubeQualityState?.quality;
+		this.qualityCurrent.textContent = currentLevel
+			? youtubeQualityLabelFromLevel( currentLevel )
+			: this._youtubeQualityState?.label
+				? String( this._youtubeQualityState.label ).toUpperCase()
+				: '1080P';
+
+	}
+
+	async _refreshYouTubeQualityState( { force = false } = {} ) {
+
+		if ( this._platform !== 'youtube' || ! this._electron ) return null;
+		const bridge = globalThis.tidewaterElectron;
+		if ( ! bridge?.getYouTubeQualityState ) return null;
+		const requestKey = `${ this._playbackId }:${ this.videoId }`;
+		if ( ! force && ( this._youtubeQualityRequestKey === requestKey || this._youtubeQualityPlaybackId === requestKey ) ) {
+
+			return this._youtubeQualityState;
+
+		}
+		this._youtubeQualityRequestKey = requestKey;
+		try {
+
+			const state = await bridge.getYouTubeQualityState();
+			if ( this._platform !== 'youtube' || requestKey !== `${ this._playbackId }:${ this.videoId }` ) return null;
+			if ( state?.ok && Array.isArray( state.levels ) ) {
+
+				const levels = state.levels.filter( ( level ) => YOUTUBE_QUALITY_LEVELS.some( ( item ) => item.value === level ) );
+				const quality = /^unknown$/i.test( String( state.quality || '' ) ) ? '' : String( state.quality || '' );
+				const label = /^unknown$/i.test( String( state.label || '' ) ) ? '' : String( state.label || '' );
+				this._youtubeQualityState = { levels, quality, label };
+				this._youtubeQualityTarget = this._resolveYouTubeQualityTarget( levels );
+				const target = this._youtubeQualityTarget;
+				const ready = Boolean( quality );
+				const settled = target === 'auto'
+					|| quality === target
+					|| label.toLowerCase() === youtubeQualityLabelFromLevel( target ).toLowerCase();
+				if ( ready && settled ) this._youtubeQualityPlaybackId = requestKey;
+				this._renderYouTubeQualityMenu();
+				if ( ready && ! settled ) void this._applyPreferredYouTubeQuality( requestKey );
+				return this._youtubeQualityState;
+
+			}
+
+		} catch ( error ) {
+
+			console.debug( 'YouTube quality state unavailable', error );
+
+		} finally {
+
+			if ( this._youtubeQualityRequestKey === requestKey ) this._youtubeQualityRequestKey = null;
+
+		}
+		return null;
+
+	}
+
+	_resolveYouTubeQualityTarget( levels = this._youtubeQualityState?.levels || [] ) {
+
+		if ( this._youtubeQualityPreference === 'auto' ) return 'auto';
+		if ( levels.includes( this._youtubeQualityPreference ) ) return this._youtubeQualityPreference;
+		const fallback = YOUTUBE_QUALITY_LEVELS.find( ( item ) => item.value !== 'auto' && levels.includes( item.value ) );
+		return fallback?.value || this._youtubeQualityPreference || 'auto';
+
+	}
+
+	async _applyPreferredYouTubeQuality( requestKey = `${ this._playbackId }:${ this.videoId }` ) {
+
+		if ( this._platform !== 'youtube' || this._youtubeQualityAutoPending ) return false;
+		if ( this._youtubeQualityAutoKey === requestKey || performance.now() < this._youtubeQualityAutoRetryAt ) return false;
+		const target = this._youtubeQualityTarget || this._resolveYouTubeQualityTarget();
+		const state = this._youtubeQualityState;
+		if ( ! target || ! state?.quality || ! state.levels.includes( target ) ) return false;
+		const label = youtubeQualityLabelFromLevel( target );
+		if ( state.quality === target || String( state.label || '' ).toLowerCase() === label.toLowerCase() ) {
+
+			this._youtubeQualityAutoKey = requestKey;
+			this._youtubeQualityPlaybackId = requestKey;
+			return true;
+
+		}
+		this._youtubeQualityAutoPending = true;
+		try {
+
+			const applied = await this._setYouTubeQuality( target, { automatic: true } );
+			if ( applied ) {
+
+				this._youtubeQualityAutoKey = requestKey;
+				this._youtubeQualityPlaybackId = requestKey;
+
+			} else {
+
+				this._youtubeQualityAutoRetryAt = performance.now() + 2000;
+
+			}
+			return applied;
+
+		} finally {
+
+			this._youtubeQualityAutoPending = false;
+
+		}
+
+	}
+
+	async _setYouTubeQuality( level, { automatic = false } = {} ) {
+
+		const bridge = globalThis.tidewaterElectron;
+		if ( ! bridge?.setYouTubeQuality ) return false;
+		const label = youtubeQualityLabelFromLevel( level );
+		this.qualityButton.disabled = ! automatic;
+		this.qualityControl.classList.add( 'is-switching' );
+		if ( ! automatic ) this._setQualityStatus( `正在切换至 ${ label }…`, 'pending' );
+		try {
+
+			const result = await bridge.setYouTubeQuality( level );
+			if ( result?.ok ) {
+
+				if ( ! automatic ) this._youtubeQualityPreference = level;
+				this._youtubeQualityTarget = level;
+				this._youtubeQualityState = {
+					levels: Array.isArray( result.final?.levels ) ? result.final.levels : this._youtubeQualityState?.levels || [],
+					quality: String( result.final?.quality || result.requested || '' ),
+					label: String( result.final?.label || label ),
+				};
+				this._renderYouTubeQualityMenu();
+				if ( automatic ) this._setQualityStatus( '', 'info' );
+				else this._setQualityStatus( `已切换至 ${ label }`, 'success', 3500 );
+				return true;
+
+			}
+			if ( ! automatic ) {
+
+				this._setQualityStatus( `${ label } 切换失败 · ${ result?.error || '播放器没有确认清晰度' }`, 'error', 6500 );
+				void this._refreshYouTubeQualityState( { force: true } );
+
+			}
+			return false;
+
+		} catch ( error ) {
+
+			if ( ! automatic ) this._setQualityStatus( `${ label } 切换失败 · ${ error?.message || String( error ) }`, 'error', 6500 );
+			return false;
+
+		} finally {
+
+			this.qualityButton.disabled = false;
+			this.qualityControl.classList.remove( 'is-switching' );
+
+		}
 
 	}
 
 	async _chooseQuality( qn ) {
 
 		this._setQualityMenuOpen( false );
+		if ( this._platform === 'youtube' ) {
+
+			await this._setYouTubeQuality( String( qn || '' ) );
+			return;
+
+		}
 		this._preferredQuality = qn;
 		if ( qn >= 64 && ! this._loggedIn ) {
 
-			this._setQualityStatus( `${ qualityLabelFromQuality( qn ) } 需要登录 · 正在打开 B站登录`, 'pending' );
+			this._setQualityStatus( `${ bilibiliQualityLabelFromQuality( qn ) } 需要登录 · 正在打开 B站登录`, 'pending' );
 			await this._openBilibiliLogin( qn );
 			return;
 
@@ -999,7 +1457,7 @@ export class BilibiliWindow {
 			this._setLoginState( Boolean( loggedIn ) );
 			if ( loggedIn ) {
 
-				this._setQualityStatus( `登录成功 · 正在重新加载并切换至 ${ qualityLabelFromQuality( quality ) }`, 'pending' );
+				this._setQualityStatus( `登录成功 · 正在重新加载并切换至 ${ bilibiliQualityLabelFromQuality( quality ) }`, 'pending' );
 				this._preferredQuality = quality;
 				this._qualityRequestKey = null;
 				this.iframe.src = 'about:blank';
@@ -1048,18 +1506,32 @@ export class BilibiliWindow {
 
 		const current = this.items[ this.itemIndex ] || null;
 		const currentBvid = this.bvid || current?.bvid;
+		const currentVideoId = this.videoId || current?.videoId;
+		const currentPlaylistId = this.playlistId || current?.playlistId || this.source?.playlistId;
+		const currentPlatform = this._platform;
 		const currentPage = this.page || current?.page;
 		const liveParts = new Map( this.parts );
 		this.config = config;
 		this.sources = config.sources || [];
 		this.defaultSource = bilibiliDefaultSource( config );
 		this.playlist = bilibiliVideoPlaylist( this.sources );
-		const playlistIndex = this.playlist.findIndex( entry => entry.bvid === currentBvid && entry.page === currentPage );
+		const playlistIndex = this.playlist.findIndex( entry => {
+
+			if ( entry.platform !== currentPlatform ) return false;
+			if ( currentPlatform === 'youtube' ) {
+
+				return Boolean( currentVideoId && entry.videoId === currentVideoId )
+					|| Boolean( currentPlaylistId && entry.playlistId === currentPlaylistId && ! entry.videoId );
+
+			}
+			return entry.bvid === currentBvid && entry.page === currentPage;
+
+		} );
 		if ( playlistIndex >= 0 ) {
 
 			const entry = this.playlist[ playlistIndex ];
 			const source = normalizeSource( entry.source, this.sources, this.defaultSource );
-			if ( currentBvid === this.bvid ) {
+			if ( currentPlatform === 'bilibili' && currentBvid === this.bvid ) {
 
 				for ( const [ page, live ] of liveParts ) {
 
@@ -1084,7 +1556,30 @@ export class BilibiliWindow {
 			this.items = source.items.map( item => ( { ...item } ) );
 			this._autoItems = source.autoItems;
 			this.totalPages = source.totalPages;
-			this.itemIndex = Math.max( 0, this.items.findIndex( item => item.bvid === currentBvid && item.page === currentPage ) );
+			this.itemIndex = Math.max( 0, this.items.findIndex( item => {
+
+				const platform = normalizeVideoPlatform( item.platform ) || this._platform;
+				if ( platform !== currentPlatform ) return false;
+				if ( platform === 'youtube' ) {
+
+					const videoId = youtubeVideoId( item.videoId || item.url || '' ) || '';
+					const playlistId = youtubePlaylistId( item.playlistId || item.url || '' ) || this.source?.playlistId || '';
+					return currentVideoId ? videoId === currentVideoId : Boolean( currentPlaylistId && playlistId === currentPlaylistId );
+
+				}
+				return item.bvid === currentBvid && item.page === currentPage;
+
+			} ) );
+			const activeItem = this.items[ this.itemIndex ] || {};
+			const activePlatform = normalizeVideoPlatform( activeItem.platform ) || normalizeVideoPlatform( source.platform ) || 'bilibili';
+			this._setPlatformState( activePlatform );
+			this._ensureFramePlatform( activePlatform );
+			this.bvid = activePlatform === 'bilibili' ? String( activeItem.bvid || '' ) : '';
+			this.videoId = activePlatform === 'youtube' ? youtubeVideoId( activeItem.videoId || activeItem.url || '' ) || '' : '';
+			this.playlistId = activePlatform === 'youtube'
+				? youtubePlaylistId( activeItem.playlistId || activeItem.url || '' ) || source.playlistId || ''
+				: '';
+			this.page = Math.max( 1, Number( activeItem.page ) || 1 );
 			if ( this._autoItems && liveParts.size ) {
 
 				this._mergeParts( [ ...this.parts ].map( ( [ page, part ] ) => ( {
@@ -1101,12 +1596,14 @@ export class BilibiliWindow {
 			this._scheduleItemEnd();
 			this.onItemChange?.( this );
 			this.announceCurrentVideoTitle();
+			void this.loadPartMetadata();
 			return true;
 
 		}
 		if ( ! current || this.el.hidden || this._mini ) {
 
 			this.setSource( this.defaultSource );
+			void this.loadPartMetadata();
 			return true;
 
 		}
@@ -1177,9 +1674,10 @@ export class BilibiliWindow {
 
 	}
 
-	_replaceIframe() {
+	_replaceIframe( platform = this._platform ) {
 
-		const next = this._electron ? this._createWebview() : this.iframe.cloneNode( false );
+		const next = this._electron ? this._createWebview( platform ) : this.iframe.cloneNode( false );
+		next.dataset.platform = platform;
 		next.removeAttribute( 'src' );
 		this.iframe.replaceWith( next );
 		this.iframe = next;
@@ -1194,6 +1692,7 @@ export class BilibiliWindow {
 	_handleGuestNavigation( rawUrl ) {
 
 		if ( ! this._electron || ! rawUrl || rawUrl === 'about:blank' ) return false;
+		if ( this._platform === 'youtube' ) return false;
 		let url;
 		try {
 
@@ -1285,7 +1784,7 @@ export class BilibiliWindow {
 
 	_playlistIndex() {
 
-		const sourceKey = this.source?.id || this.source?.bvid || this.source?.url;
+		const sourceKey = videoSourceKey( this.source );
 		return this.playlist.findIndex( ( entry ) => entry.sourceKey === sourceKey && entry.itemIndex === this.itemIndex );
 
 	}
@@ -1326,9 +1825,44 @@ export class BilibiliWindow {
 
 	}
 
+	_stopPauseGuard() {
+
+		if ( this._pauseGuardTimer ) clearInterval( this._pauseGuardTimer );
+		this._pauseGuardTimer = 0;
+		this._pauseGuardUntil = 0;
+
+	}
+
+	_startPauseGuard() {
+
+		this._stopPauseGuard();
+		if ( this._autoplay ) return;
+		this._pauseGuardUntil = performance.now() + 3500;
+		const enforce = () => {
+
+			if ( this._autoplay || performance.now() >= this._pauseGuardUntil || this._mini || this.el.hidden ) {
+
+				if ( performance.now() >= this._pauseGuardUntil ) this._stopPauseGuard();
+				return;
+
+			}
+			this._playback.paused = true;
+			this._syncPlaybackControls();
+			this._sendCommand( { type: 'pause' } );
+
+		};
+		enforce();
+		this._pauseGuardTimer = window.setInterval( enforce, 200 );
+
+	}
+
 	enterMini() {
 
 		if ( this.el.hidden || this._mini ) return false;
+		const item = this.items[ this.itemIndex ];
+		const configuredStart = parseMediaTime( item?.startSeconds ?? item?.start ) ?? 0;
+		this._resumeStartSeconds = Math.max( configuredStart, Number( this._playback.currentTime ) || 0 );
+		this._stopPauseGuard();
 		this._mini = true;
 		this.toggleTvFullscreen( false );
 		this._setQualityMenuOpen( false );
@@ -1345,18 +1879,42 @@ export class BilibiliWindow {
 
 	resumeFromMini() {
 
+		return this.expandFromMini( { load: true, autoplay: true } );
+
+	}
+
+	expandFromMini( { load = true, autoplay = true, startSeconds = null } = {} ) {
+
 		if ( ! this._mini ) return false;
 		this._mini = false;
 		this.el.classList.remove( 'is-mini' );
 		this.host.classList.remove( 'has-bilibili-mini' );
-		this._replaceIframe();
-		this._autoplay = true;
-		this.src = this._electron
-			? bilibiliVideoPageUrl( this.bvid, this.page, { startSeconds: this.items[ this.itemIndex ]?.startSeconds || 0 } )
-			: bilibiliPlayerUrl( this.bvid, this.page, { autoplay: true, startSeconds: this.items[ this.itemIndex ]?.startSeconds || 0 } );
-		this.iframe.src = this.src;
-		void this.loadPartMetadata();
-		this.announceCurrentVideoTitle();
+		this.el.classList.remove( 'is-loaded' );
+		this._loaded = false;
+		if ( load ) {
+
+			this._replaceIframe( this._platform );
+			this._autoplay = Boolean( autoplay );
+			this._startPauseGuard();
+			const item = this.items[ this.itemIndex ] || {};
+			const requestedStart = parseMediaTime( startSeconds );
+			const configuredStart = parseMediaTime( item.startSeconds ?? item.start ) ?? 0;
+			this._resumeStartSeconds = Math.max( 0, requestedStart ?? this._resumeStartSeconds ?? configuredStart );
+			this._resumePendingTarget = this._resumeStartSeconds > 0 ? this._resumeStartSeconds : null;
+			this.src = this._platform === 'youtube'
+				? youtubeEmbedUrl( this.videoId, {
+					playlistId: this.videoId ? '' : this.playlistId,
+					autoplay: this._autoplay,
+					startSeconds: this._resumeStartSeconds,
+				} )
+				: this._electron
+					? bilibiliVideoPageUrl( this.bvid, this.page, { startSeconds: this._resumeStartSeconds } )
+					: bilibiliPlayerUrl( this.bvid, this.page, { autoplay: this._autoplay, startSeconds: this._resumeStartSeconds } );
+			this.iframe.src = this.src;
+			void this.loadPartMetadata();
+			this.announceCurrentVideoTitle();
+
+		}
 		this._emitDisplayState();
 		return true;
 
@@ -1365,7 +1923,11 @@ export class BilibiliWindow {
 	currentVideoTitle() {
 
 		const current = this.items[ this.itemIndex ] || { page: this.page, title: '' };
-		return normalizeBilibiliVideoTitle( current.title || this.parts.get( current.page )?.title );
+		return normalizeBilibiliVideoTitle(
+			current.title
+			|| ( this._platform === 'bilibili' ? this.parts.get( current.page )?.title : '' )
+			|| ( this._platform === 'youtube' ? this.source?.title : '' ),
+		);
 
 	}
 
@@ -1378,6 +1940,43 @@ export class BilibiliWindow {
 		const durationSeconds = Number.isFinite( timeline.duration ) && timeline.duration > 0
 			? Math.floor( timeline.duration ) : null;
 		return { title, progressSeconds, durationSeconds };
+
+	}
+
+	restorePlaybackPosition( itemIndex, positionSeconds ) {
+
+		if ( ! Number.isSafeInteger( itemIndex ) || itemIndex < 0 || itemIndex >= this.items.length ) return false;
+		this._useItem( itemIndex, {
+			autoplay: false,
+			startSeconds: Number.isFinite( Number( positionSeconds ) ) ? Number( positionSeconds ) : null,
+		} );
+		return true;
+
+	}
+
+	playbackPersistenceState() {
+
+		const item = this.items[ this.itemIndex ];
+		if ( ! item ) return null;
+		const configuredStart = parseMediaTime( item.startSeconds ?? item.start ) ?? 0;
+		const positionSeconds = Math.max(
+			configuredStart,
+			Number( this._resumeStartSeconds ) || Number( this._playback.currentTime ) || configuredStart,
+		);
+		return {
+			version: 1,
+			sourceKey: videoSourceKey( this.source ),
+			platform: this._platform,
+			itemIndex: this.itemIndex,
+			videoId: this.videoId || '',
+			bvid: this.bvid || '',
+			page: this.page,
+			title: this.currentVideoTitle(),
+			positionSeconds: Math.max( 0, Math.floor( positionSeconds ) ),
+			durationSeconds: Number.isFinite( this._playback.duration ) && this._playback.duration > 0
+				? Math.floor( this._playback.duration ) : null,
+			updatedAtMs: Date.now(),
+		};
 
 	}
 
@@ -1484,7 +2083,7 @@ export class BilibiliWindow {
 
 	}
 
-	_useItem( index, { autoplay = false } = {} ) {
+	_useItem( index, { autoplay = false, startSeconds = null } = {} ) {
 
 		this._clearItemEndTimer();
 		this._advancing = false;
@@ -1494,14 +2093,42 @@ export class BilibiliWindow {
 		this._setQualityStatus( '' );
 		this.itemIndex = Math.min( this.items.length - 1, Math.max( 0, Number( index ) || 0 ) );
 		this._playbackId ++;
+		this._youtubeQualityState = null;
+		this._youtubeQualityRequestKey = null;
+		this._youtubeQualityPlaybackId = null;
+		this._youtubeQualityTarget = null;
+		this._youtubeQualityAutoKey = null;
+		this._youtubeQualityAutoPending = false;
+		this._youtubeQualityAutoRetryAt = 0;
+		this._pendingPlaybackIntent = null;
+		this._pendingSeekSeconds = null;
 		const item = this.items[ this.itemIndex ];
-		this.bvid = item.bvid;
-		this.page = item.page;
+		const platform = normalizeVideoPlatform( item.platform ) || this._platform;
+		this._setPlatformState( platform );
+		this._ensureFramePlatform( platform );
+		this.bvid = platform === 'bilibili' ? String( item.bvid || '' ) : '';
+		this.videoId = platform === 'youtube' ? youtubeVideoId( item.videoId || item.url || '' ) || '' : '';
+		this.playlistId = platform === 'youtube'
+			? youtubePlaylistId( item.playlistId || item.url || '' ) || this.source?.playlistId || ''
+			: '';
+		this.page = Math.max( 1, Number( item.page ) || 1 );
+		const configuredStart = parseMediaTime( item.startSeconds ?? item.start ) ?? 0;
+		const requestedStart = parseMediaTime( startSeconds );
+		this._resumeStartSeconds = Math.max( 0, requestedStart ?? configuredStart );
+		this._resumePendingTarget = this._resumeStartSeconds > 0 ? this._resumeStartSeconds : null;
 		this._autoplay = autoplay;
-		this.src = this._electron
-			? bilibiliVideoPageUrl( this.bvid, this.page, { startSeconds: item.startSeconds || 0 } )
-			: bilibiliPlayerUrl( this.bvid, this.page, { autoplay, startSeconds: item.startSeconds || 0 } );
-		this.iframe.setAttribute( 'aria-label', `哔哩哔哩视频 ${ this.bvid }` );
+		this.src = platform === 'youtube'
+			? youtubeEmbedUrl( this.videoId, {
+				playlistId: this.videoId ? '' : this.playlistId,
+				autoplay,
+				startSeconds: this._resumeStartSeconds,
+			} )
+			: this._electron
+				? bilibiliVideoPageUrl( this.bvid, this.page, { startSeconds: this._resumeStartSeconds } )
+				: bilibiliPlayerUrl( this.bvid, this.page, { autoplay, startSeconds: this._resumeStartSeconds } );
+		this.iframe.setAttribute( 'aria-label', platform === 'youtube'
+			? `YouTube 视频 ${ this.videoId || this.playlistId }`
+			: `哔哩哔哩视频 ${ this.bvid }` );
 		this._playback = { currentTime: 0, duration: null, paused: true, width: 0, height: 0, muted: false, volume: 1 };
 		this._qualityRequestKey = null;
 		this._qualityPending = null;
@@ -1514,6 +2141,14 @@ export class BilibiliWindow {
 		this._syncPlaybackControls();
 		this._syncLabels();
 		this.onItemChange?.( this );
+
+	}
+
+	_ensureFramePlatform( platform ) {
+
+		if ( this.iframe?.dataset.platform === platform ) return false;
+		this._replaceIframe( platform );
+		return true;
 
 	}
 
@@ -1547,6 +2182,7 @@ export class BilibiliWindow {
 
 	async _requestElectronQuality( qn, { automatic = false } = {} ) {
 
+		if ( this._platform === 'youtube' ) return false;
 		const bridge = globalThis.tidewaterElectron;
 		if ( bridge?.setBilibiliQuality ) {
 
@@ -1559,22 +2195,33 @@ export class BilibiliWindow {
 				const result = await bridge.setBilibiliQuality( qn );
 				if ( requestId !== this._qualityRequestId ) return false;
 				const final = result?.final || {};
+				const finalWidth = Math.max( 0, Number( final.width ) || 0 );
 				const finalHeight = Math.max( 0, Number( final.height ) || 0 );
-				const finalQuality = Number.isFinite( Number( result?.quality ) )
-					? Number( result.quality ) : finalHeight > 0 ? this._heightToQuality( finalHeight ) : null;
+				const finalQuality = bilibiliResolvedQuality(
+					result?.quality,
+					final?.activeQn,
+					finalWidth,
+					finalHeight,
+					qn,
+				);
 				if ( finalHeight > 0 ) {
 
 					this._playback.height = finalHeight;
-					this._playback.width = Math.max( 0, Number( final.width ) || this._playback.width );
+					this._playback.width = finalWidth || this._playback.width;
 					this.el.dataset.videoHeight = String( finalHeight );
 
 				}
-				if ( finalQuality !== null ) this.el.dataset.bilibiliQuality = String( finalQuality );
+				if ( Number.isFinite( finalQuality ) && finalQuality > 0 ) {
+
+					this.el.dataset.bilibiliQuality = String( finalQuality );
+
+				}
 				if ( result?.ok ) {
 
-					this._selectedQuality = Number.isFinite( finalQuality ) ? finalQuality : qn;
-					const actualLabel = qualityLabelFromQuality( this._selectedQuality ) !== '--'
-						? qualityLabelFromQuality( this._selectedQuality ) : qualityLabelFromHeight( finalHeight );
+					this._selectedQuality = Number.isFinite( finalQuality ) && finalQuality > 0 ? finalQuality : qn;
+					const actualLabel = bilibiliQualityLabelFromQuality( this._selectedQuality ) !== '--'
+						? bilibiliQualityLabelFromQuality( this._selectedQuality )
+						: bilibiliQualityLabelFromDimensions( finalWidth, finalHeight );
 					this.qualityCurrent.textContent = actualLabel;
 					this._setQualityStatus( automatic ? '' : `已切换至 ${ actualLabel }`, 'success', 4000 );
 					this._renderQualityMenu();
@@ -1582,10 +2229,11 @@ export class BilibiliWindow {
 					return true;
 
 				}
-				const actualLabel = qualityLabelFromHeight( finalHeight ) !== '--'
-					? qualityLabelFromHeight( finalHeight ) : qualityLabelFromQuality( finalQuality );
-				const target = qualityLabelFromQuality( qn );
-				if ( Number.isFinite( finalQuality ) ) this._selectedQuality = finalQuality;
+				const actualLabel = bilibiliQualityLabelFromDimensions( finalWidth, finalHeight ) !== '--'
+					? bilibiliQualityLabelFromDimensions( finalWidth, finalHeight )
+					: bilibiliQualityLabelFromQuality( finalQuality );
+				const target = bilibiliQualityLabelFromQuality( qn );
+				if ( Number.isFinite( finalQuality ) && finalQuality > 0 ) this._selectedQuality = finalQuality;
 				const error = String( result?.error || '播放器没有确认清晰度切换' );
 				this._setQualityStatus(
 					`${ target } 切换失败${ actualLabel !== '--' ? ` · 当前 ${ actualLabel }` : '' } · ${ error }`,
@@ -1603,7 +2251,7 @@ export class BilibiliWindow {
 				console.debug( 'Bilibili quality request failed', error );
 				if ( requestId === this._qualityRequestId ) {
 
-					this._setQualityStatus( `${ qualityLabelFromQuality( qn ) } 切换失败 · ${ error?.message || String( error ) }`, 'error', 7000 );
+					this._setQualityStatus( `${ bilibiliQualityLabelFromQuality( qn ) } 切换失败 · ${ error?.message || String( error ) }`, 'error', 7000 );
 
 				}
 
@@ -1627,6 +2275,15 @@ export class BilibiliWindow {
 
 	async _setElectronMuted( muted ) {
 
+		if ( this._platform === 'youtube' ) {
+
+			this._playback.muted = Boolean( muted );
+			this._mutedOverride = Boolean( muted );
+			this._syncPlaybackControls();
+			this._sendCommand( { type: 'mute', muted } );
+			return true;
+
+		}
 		const bridge = globalThis.tidewaterElectron;
 		if ( bridge?.setBilibiliMuted ) {
 
@@ -1645,6 +2302,9 @@ export class BilibiliWindow {
 			} catch {}
 
 		}
+		this._playback.muted = Boolean( muted );
+		this._mutedOverride = Boolean( muted );
+		this._syncPlaybackControls();
 		this._sendCommand( { type: 'mute', muted } );
 		return false;
 
@@ -1653,6 +2313,12 @@ export class BilibiliWindow {
 	async _setElectronVolume( percent ) {
 
 		const volume = Math.max( 0, Math.min( 1, Number( percent ) / 100 ) );
+		if ( this._platform === 'youtube' ) {
+
+			this._sendCommand( { type: 'volume', volume } );
+			return false;
+
+		}
 		const bridge = globalThis.tidewaterElectron;
 		if ( bridge?.setBilibiliVolume ) {
 
@@ -1686,11 +2352,14 @@ export class BilibiliWindow {
 			type: 'configure',
 			autoplay: this._autoplay,
 			bvid: this.bvid,
+			videoId: this.videoId,
+			playlistId: this.playlistId,
+			platform: this._platform,
 			page: this.page,
-			startSeconds: Number( item?.startSeconds ) || 0,
+			startSeconds: Number( this._resumeStartSeconds ) || 0,
 			endSeconds: Number.isFinite( Number( item?.endSeconds ) ) ? Number( item.endSeconds ) : null,
 			preferredQuality: this._preferredQuality,
-			requestQuality: this._loggedIn || this._preferredQuality <= 32,
+			requestQuality: this._platform === 'bilibili' && ( this._loggedIn || this._preferredQuality <= 32 ),
 			playbackId: this._playbackId,
 		} );
 
@@ -1735,6 +2404,26 @@ export class BilibiliWindow {
 
 			this._frameReady = true;
 			this._syncElectronConfig();
+			if ( this._pendingSeekSeconds !== null ) {
+
+				this._sendCommand( { type: 'seek', time: this._pendingSeekSeconds, allowAdvance: false } );
+				this._pendingSeekSeconds = null;
+
+			}
+			if ( this._pendingPlaybackIntent ) {
+
+				if ( this._pendingPlaybackIntent === 'play' ) this._stopPauseGuard();
+				this._sendCommand( { type: this._pendingPlaybackIntent } );
+				this._pendingPlaybackIntent = null;
+
+			}
+			if ( performance.now() < this._pauseGuardUntil && ! this._autoplay ) {
+
+				this._playback.paused = true;
+				this._sendCommand( { type: 'pause' } );
+				this._syncPlaybackControls();
+
+			}
 			return;
 
 		}
@@ -1769,13 +2458,48 @@ export class BilibiliWindow {
 				muted: this._mutedOverride ?? reportedMuted,
 				volume: this._volumeOverride ?? reportedVolume,
 			};
+			const currentItem = this.items[ this.itemIndex ];
+			const configuredStart = parseMediaTime( currentItem?.startSeconds ?? currentItem?.start ) ?? 0;
+			if ( ! this._mini && ! this.el.hidden ) {
+
+				const pendingTarget = Number( this._resumePendingTarget );
+				if ( Number.isFinite( pendingTarget ) && pendingTarget > 0 && currentTime + 2 < pendingTarget ) {
+
+					this._resumeStartSeconds = Math.max( configuredStart, pendingTarget );
+
+				} else {
+
+					this._resumePendingTarget = null;
+					this._resumeStartSeconds = Math.max( configuredStart, currentTime );
+
+				}
+
+			}
+			if ( performance.now() < this._pauseGuardUntil && ! this._autoplay && ! message.paused ) {
+
+				this._playback.paused = true;
+				this._sendCommand( { type: 'pause' } );
+				this._syncPlaybackControls();
+
+			}
+			const reportedQuality = message.quality === null || message.quality === undefined
+				? Number.NaN : Number( message.quality );
+			if ( this._platform === 'bilibili' && Number.isFinite( reportedQuality ) && reportedQuality >= 0 ) {
+
+				this._selectedQuality = reportedQuality;
+				this.el.dataset.bilibiliQuality = String( reportedQuality );
+
+			}
 			if ( message.attached ) {
 
 				this._loaded = true;
 				this.el.classList.add( 'is-loaded' );
 				const requested = this._preferredQuality;
 				const key = `${ this.bvid }:${ this.page }:${ requested }`;
-				if ( ( this._loggedIn || requested <= 32 ) && this._qualityRequestKey !== key && this._qualityPending === null ) {
+				if ( this._platform === 'bilibili'
+					&& ( this._loggedIn || requested <= 32 )
+					&& this._qualityRequestKey !== key
+					&& this._qualityPending === null ) {
 
 					this._qualityRequestKey = key;
 					void this._requestElectronQuality( requested, { automatic: true } );
@@ -1783,16 +2507,26 @@ export class BilibiliWindow {
 				}
 
 			}
-			if ( Number.isFinite( playbackId ) && this._danmakuPlaybackId !== playbackId ) {
+			if ( this._platform === 'bilibili' && Number.isFinite( playbackId ) && this._danmakuPlaybackId !== playbackId ) {
 
 				this._danmakuPlaybackId = playbackId;
 				void globalThis.tidewaterElectron?.disableBilibiliDanmaku?.();
 
 			}
-			const selectedLabel = qualityLabelFromQuality( this._selectedQuality );
-			this.qualityCurrent.textContent = selectedLabel !== '--'
-				? selectedLabel : qualityLabelFromHeight( this._playback.height );
-			this._renderQualityMenu();
+			if ( this._platform === 'bilibili' ) {
+
+				const selectedLabel = bilibiliQualityLabelFromQuality( this._selectedQuality );
+				this.qualityCurrent.textContent = selectedLabel !== '--'
+					? selectedLabel
+					: bilibiliQualityLabelFromDimensions( this._playback.width, this._playback.height );
+				this._renderQualityMenu();
+
+			} else {
+
+				void this._refreshYouTubeQualityState();
+				this._renderYouTubeQualityMenu();
+
+			}
 			this._syncPlaybackControls();
 			return;
 
@@ -1807,7 +2541,7 @@ export class BilibiliWindow {
 		}
 		if ( message.type === 'playback-error' ) {
 
-			console.warn( 'Bilibili playback error', message.message );
+			console.warn( `${ this._platform === 'youtube' ? 'YouTube' : 'Bilibili' } playback error`, message.message );
 			return;
 
 		}
@@ -1866,7 +2600,7 @@ export class BilibiliWindow {
 		const muted = this._playback.muted || this._playback.volume === 0;
 		this.volumeButton.classList.toggle( 'is-muted', muted );
 		this.volumeButton.setAttribute( 'aria-label', muted ? '取消静音' : '静音' );
-		const volumePercent = Math.round( this._playback.volume * 100 );
+		const volumePercent = muted ? 0 : Math.round( this._playback.volume * 100 );
 		this.volumeSlider.value = String( volumePercent );
 		this.volumeSlider.style.setProperty( '--gm-bili-volume', `${ volumePercent }%` );
 		this.volumeValue.textContent = String( volumePercent );
@@ -1919,6 +2653,7 @@ export class BilibiliWindow {
 
 	async loadPartMetadata() {
 
+		if ( this._platform === 'youtube' ) return this._loadYouTubePlaylistMetadata();
 		const bvid = this.bvid;
 		const cached = metadataCache.get( bvid );
 		if ( cached ) {
@@ -1959,8 +2694,103 @@ export class BilibiliWindow {
 
 	}
 
+	async _loadYouTubePlaylistMetadata() {
+
+		const playlistId = this.playlistId;
+		const source = this.source;
+		if ( ! playlistId || ! this._autoItems || ! source || playlistId !== source.playlistId ) return null;
+		const cached = youtubePlaylistMetadataCache.get( playlistId );
+		if ( cached ) {
+
+			this._applyYouTubePlaylistMetadata( cached, source );
+			return cached;
+
+		}
+		this._metadataController?.abort();
+		const controller = this._metadataController = new AbortController();
+		try {
+
+			const response = await fetch( `/api/youtube/playlist?list=${ encodeURIComponent( playlistId ) }`, {
+				headers: { Accept: 'application/json' },
+				signal: controller.signal,
+			} );
+			if ( ! response.ok ) return null;
+			const body = await response.json();
+			if ( this.source !== source || this.playlistId !== playlistId || ! Array.isArray( body?.videos ) ) return null;
+			const value = {
+				playlistId,
+				title: String( body.title || '' ).trim(),
+				videos: body.videos.map( ( video, index ) => ( {
+					videoId: youtubeVideoId( video?.videoId || '' ) || '',
+					title: String( video?.title || '' ).trim(),
+					durationSeconds: Number( video?.durationSeconds ) || 0,
+					sort: index,
+				} ) ).filter( ( video ) => video.videoId ),
+			};
+			if ( ! value.videos.length ) return null;
+			youtubePlaylistMetadataCache.set( playlistId, value );
+			this._applyYouTubePlaylistMetadata( value, source );
+			return value;
+
+		} catch ( error ) {
+
+			if ( error.name !== 'AbortError' ) console.debug( 'YouTube playlist metadata unavailable', error );
+			return null;
+
+		} finally {
+
+			if ( this._metadataController === controller ) this._metadataController = null;
+
+		}
+
+	}
+
+	_applyYouTubePlaylistMetadata( value, source = this.source ) {
+
+		if ( this._platform !== 'youtube' || this.source !== source || ! Array.isArray( value?.videos ) || ! value.videos.length ) return false;
+		const currentVideoId = this.videoId;
+		const resolvedItems = value.videos.map( ( video ) => ( {
+			platform: 'youtube',
+			videoId: video.videoId,
+			playlistId: value.playlistId,
+			title: video.title,
+			durationSeconds: video.durationSeconds || 0,
+		} ) );
+		source.items = resolvedItems;
+		const sourceKey = videoSourceKey( source );
+		const configuredSource = this.sources.find( ( candidate ) => videoSourceKey( candidate ) === sourceKey );
+		if ( configuredSource ) {
+
+			configuredSource.items = resolvedItems.map( ( item ) => ( { ...item } ) );
+			if ( ! configuredSource.title && value.title ) configuredSource.title = value.title;
+
+		}
+		if ( ! source.title && value.title ) source.title = value.title;
+		const normalized = normalizeSource( source, this.sources, this.defaultSource );
+		this.source = normalized;
+		this.items = normalized.items.map( ( item ) => ( { ...item } ) );
+		this._autoItems = false;
+		this.totalPages = this.items.length;
+		this.playlist = bilibiliVideoPlaylist( this.sources );
+		this.itemIndex = currentVideoId
+			? Math.max( 0, this.items.findIndex( ( item ) => item.videoId === currentVideoId ) )
+			: 0;
+		const item = this.items[ this.itemIndex ] || {};
+		this.videoId = youtubeVideoId( item.videoId || '' ) || '';
+		this.playlistId = youtubePlaylistId( item.playlistId || '' ) || value.playlistId;
+		this.page = this.itemIndex + 1;
+		this._syncPlaybackControls();
+		this._syncLabels();
+		this.onPlaylistChange?.( this );
+		this.onItemChange?.( this );
+		this.announceCurrentVideoTitle();
+		return true;
+
+	}
+
 	unload() {
 
+		this._stopPauseGuard();
 		this._metadataController?.abort();
 		this.toggleTvFullscreen( false );
 		this._setQualityMenuOpen( false );
@@ -2034,7 +2864,10 @@ export class BilibiliWindow {
 	_syncLabels() {
 
 		const current = this.items[ this.itemIndex ] || { bvid: this.bvid, page: this.page, title: '' };
-		const currentTitle = current.title || this.parts.get( current.page )?.title || `第 ${ current.page } P`;
+		const currentTitle = current.title
+			|| ( this._platform === 'bilibili' ? this.parts.get( current.page )?.title : '' )
+			|| ( this._platform === 'youtube' ? this.source?.title : '' )
+			|| ( this._platform === 'youtube' ? 'YouTube 视频' : `第 ${ current.page } P` );
 		const position = this.itemIndex + 1;
 		this.titleLabel.textContent = currentTitle;
 		const playlistIndex = this._playlistIndex();
@@ -2053,6 +2886,7 @@ export class BilibiliWindow {
 
 	dispose() {
 
+		this._stopPauseGuard();
 		this._unsubscribeInvalidVideo?.();
 		window.removeEventListener( 'keydown', this._onShortcut, true );
 		window.removeEventListener( 'blur', this._onWindowBlur );
