@@ -11,7 +11,9 @@ import {
 	bilibiliQualityLabelFromDimensions,
 	bilibiliQualityLabelFromQuality,
 	bilibiliResolvedQuality,
+	bilibiliVideoDisplayTitle,
 	bilibiliVideoPlaylist,
+	groupBilibiliVideoPlaylist,
 	videoSourceKey,
 	youtubeEmbedUrl,
 } from '../src/ui/BilibiliWindow.js';
@@ -37,8 +39,21 @@ assert.ok( catalog, 'display flags are accepted in the video catalog' );
 assert.deepEqual(
 	bilibiliVideoPlaylist( catalog.sources ).map( entry => entry.title ),
 	[ 'Visible', 'Visible part' ],
-	'display false removes sources and items from the selectable playlist',
+	'display false removes sources and items without flattening cross-source playback navigation',
 );
+const groupedCatalog = groupBilibiliVideoPlaylist( bilibiliVideoPlaylist( catalog.sources ) );
+assert.deepEqual( groupedCatalog.map( group => [ group.title, group.collection ] ), [
+	[ 'Visible', false ],
+	[ 'Mixed', true ],
+], 'explicit item collections are grouped only in the picker' );
+assert.deepEqual( groupedCatalog[ 1 ].entries.map( entry => entry.title ), [ 'Visible part' ],
+	'playable entries stay inside the collection group with their original item index' );
+assert.equal( bilibiliVideoDisplayTitle( '行尸走肉', 'S1E1' ), '行尸走肉S1E1',
+	'collection and item titles are concatenated for the player label' );
+assert.equal( bilibiliVideoDisplayTitle( '少年包青天', '第1集' ), '少年包青天第1集',
+	'collection title and localized episode title are concatenated for the player label' );
+assert.equal( bilibiliVideoDisplayTitle( '少年包青天', '少年包青天 EP01' ), '少年包青天 EP01',
+	'avoid duplicating an item title that already contains the collection title' );
 assert.equal( normalizeBilibiliConfig( {
 	version: 1,
 	sources: [ { title: 'Invalid', url: 'https://www.bilibili.com/video/BV1xx411c7mD', display: 'false' } ],
@@ -80,14 +95,27 @@ const persistedConfig = normalizeBilibiliConfig( JSON.parse(
 ) );
 const persistedYouTube = persistedConfig?.sources.find( ( source ) => source.platform === 'youtube' );
 assert.equal( persistedYouTube?.items?.length, 40, 'the configured YouTube playlist should contain all 40 episodes' );
-assert.equal( persistedYouTube.items[ 0 ].title, '少年包青天 EP01' );
-assert.match( persistedYouTube.items[ 39 ].title, /^少年包青天 EP40/ );
+assert.equal( persistedYouTube.items[ 0 ].title, '第1集' );
+assert.equal( persistedYouTube.items[ 39 ].title, '第40集' );
 assert.equal( persistedYouTube.items[ 0 ].start, '0:02:02' );
 assert.equal( persistedYouTube.items[ 0 ].end, '0:45:05' );
 const persistedYouTubeEntries = bilibiliVideoPlaylist( persistedConfig.sources )
 	.filter( ( entry ) => entry.sourceKey === persistedYouTube.url );
 assert.equal( persistedYouTubeEntries.length, 40 );
 assert.ok( persistedYouTubeEntries.every( ( entry ) => entry.platform === 'youtube' && entry.videoId ) );
+const persistedWalkingDead = persistedConfig.sources.find( ( source ) => source.title === '行尸走肉' );
+assert.equal( persistedWalkingDead?.url, 'https://www.bilibili.com/video/BV1qraW65ECz' );
+assert.equal( persistedWalkingDead?.items?.length, 177, 'all 177 Bilibili parts are stored in the collection config' );
+const persistedWalkingDeadGroup = groupBilibiliVideoPlaylist( bilibiliVideoPlaylist( persistedConfig.sources ) )
+	.find( ( group ) => group.source === persistedWalkingDead );
+assert.equal( persistedWalkingDeadGroup?.collection, true );
+assert.equal( persistedWalkingDeadGroup?.entries.length, 177 );
+assert.equal( persistedWalkingDeadGroup?.entries[ 0 ]?.title, 'S1E1' );
+assert.equal( persistedWalkingDeadGroup?.entries[ 176 ]?.title, 'S11E24' );
+assert.equal( bilibiliVideoDisplayTitle(
+	persistedWalkingDeadGroup?.title || '',
+	persistedWalkingDeadGroup?.entries[ 0 ]?.title || '',
+), '行尸走肉S1E1' );
 assert.equal( youtubeVideoId( 'https://youtu.be/dQw4w9WgXcQ?t=10' ), 'dQw4w9WgXcQ' );
 assert.equal( youtubePlaylistId( 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890' ), 'PL1234567890' );
 const embedUrl = new URL( youtubeEmbedUrl( 'dQw4w9WgXcQ', {

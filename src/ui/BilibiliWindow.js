@@ -282,6 +282,7 @@ function normalizeSource( input, sources, defaultSource ) {
 		? findBilibiliVideoSource( input, sources )
 		: input || defaultSource || sources[ 0 ] || { url: FALLBACK_BVID };
 	const platform = normalizeVideoPlatform( source.platform ) || 'bilibili';
+	const grouped = Array.isArray( source.items ) && source.items.length > 0;
 	if ( platform === 'youtube' ) {
 
 		const playlistId = youtubePlaylistId( source.playlistId || source.url || '' ) || '';
@@ -324,6 +325,7 @@ function normalizeSource( input, sources, defaultSource ) {
 			startIndex,
 			autoItems: autoItems && Boolean( playlistId ),
 			totalPages: items.length,
+			grouped,
 		};
 
 	}
@@ -371,6 +373,7 @@ function normalizeSource( input, sources, defaultSource ) {
 		startIndex,
 		autoItems,
 		totalPages: items.length,
+		grouped,
 	};
 
 }
@@ -436,6 +439,7 @@ export function bilibiliVideoPlaylist( sources = [] ) {
 				page,
 				title,
 				sort: bilibiliSortValue( value.sort, source.sort ),
+				durationSeconds: Number( value.durationSeconds ?? value.duration ?? source.durationSeconds ?? source.duration ) || 0,
 				startSeconds: parseMediaTime( value.startSeconds ?? value.start ?? source.startSeconds ?? source.start ) ?? 0,
 				endSeconds: parseMediaTime( value.endSeconds ?? value.end ?? source.endSeconds ?? source.end ),
 			} );
@@ -444,6 +448,56 @@ export function bilibiliVideoPlaylist( sources = [] ) {
 
 	}
 	return stableBilibiliSort( entries, ( entry ) => entry.sort );
+
+}
+
+export function bilibiliVideoDisplayTitle( sourceTitle, itemTitle ) {
+
+	const source = normalizeBilibiliVideoTitle( sourceTitle );
+	const item = normalizeBilibiliVideoTitle( itemTitle );
+	if ( ! source ) return item;
+	if ( ! item ) return source;
+	if ( item.startsWith( source ) ) return item;
+	return `${ source }${ item }`;
+
+}
+
+export function groupBilibiliVideoPlaylist( entries = [] ) {
+
+	const groups = [];
+	let collection = null;
+	for ( const entry of entries ) {
+
+		const isCollection = Array.isArray( entry.source?.items ) && entry.source.items.length > 0;
+		if ( ! isCollection ) {
+
+			collection = null;
+			groups.push( {
+				collection: false,
+				sourceKey: entry.sourceKey,
+				source: entry.source,
+				title: entry.title,
+				entries: [ entry ],
+			} );
+			continue;
+
+		}
+		if ( ! collection || collection.sourceKey !== entry.sourceKey ) {
+
+			collection = {
+				collection: true,
+				sourceKey: entry.sourceKey,
+				source: entry.source,
+				title: entry.source?.title || entry.title,
+				entries: [],
+			};
+			groups.push( collection );
+
+		}
+		collection.entries.push( entry );
+
+	}
+	return groups;
 
 }
 
@@ -1879,11 +1933,11 @@ export class BilibiliWindow {
 
 	resumeFromMini() {
 
-		return this.expandFromMini( { load: true, autoplay: true } );
+		return this.expandFromMini( { load: true, autoplay: false } );
 
 	}
 
-	expandFromMini( { load = true, autoplay = true, startSeconds = null } = {} ) {
+	expandFromMini( { load = true, autoplay = false, startSeconds = null } = {} ) {
 
 		if ( ! this._mini ) return false;
 		this._mini = false;
@@ -1920,14 +1974,23 @@ export class BilibiliWindow {
 
 	}
 
+	_itemDisplayTitle( current, fallback = '' ) {
+
+		const itemTitle = current.title
+			|| ( this._platform === 'bilibili' ? this.parts.get( current.page )?.title : '' )
+			|| ( this._platform === 'youtube' ? this.source?.title : '' )
+			|| fallback;
+		const displayTitle = this.source?.grouped
+			? bilibiliVideoDisplayTitle( this.source?.title || '', itemTitle )
+			: itemTitle;
+		return normalizeBilibiliVideoTitle( displayTitle );
+
+	}
+
 	currentVideoTitle() {
 
 		const current = this.items[ this.itemIndex ] || { page: this.page, title: '' };
-		return normalizeBilibiliVideoTitle(
-			current.title
-			|| ( this._platform === 'bilibili' ? this.parts.get( current.page )?.title : '' )
-			|| ( this._platform === 'youtube' ? this.source?.title : '' ),
-		);
+		return this._itemDisplayTitle( current );
 
 	}
 
@@ -2384,6 +2447,15 @@ export class BilibiliWindow {
 
 			this._setKeyboardActive( true );
 			this._emitInteract( { source: 'player' } );
+			return;
+
+		}
+		if ( message.type === 'player-toggle-playback' ) {
+
+			if ( this._mini || this.el.hidden ) return;
+			this._setKeyboardActive( true );
+			this._emitInteract( { source: 'player' } );
+			this.togglePlayback();
 			return;
 
 		}
@@ -2864,10 +2936,10 @@ export class BilibiliWindow {
 	_syncLabels() {
 
 		const current = this.items[ this.itemIndex ] || { bvid: this.bvid, page: this.page, title: '' };
-		const currentTitle = current.title
-			|| ( this._platform === 'bilibili' ? this.parts.get( current.page )?.title : '' )
-			|| ( this._platform === 'youtube' ? this.source?.title : '' )
-			|| ( this._platform === 'youtube' ? 'YouTube 视频' : `第 ${ current.page } P` );
+		const currentTitle = this._itemDisplayTitle(
+			current,
+			this._platform === 'youtube' ? 'YouTube 视频' : `第 ${ current.page } P`,
+		);
 		const position = this.itemIndex + 1;
 		this.titleLabel.textContent = currentTitle;
 		const playlistIndex = this._playlistIndex();
@@ -2877,10 +2949,20 @@ export class BilibiliWindow {
 		const previousIndex = cyclic ? ( playlistIndex - 1 + length ) % length : -1;
 		const next = cyclic ? this.playlist[ nextIndex ] : null;
 		const previous = cyclic ? this.playlist[ previousIndex ] : null;
+		const nextTitle = next
+			? next.source?.grouped
+				? bilibiliVideoDisplayTitle( next.source.title, next.title )
+				: next.title
+			: '';
+		const previousTitle = previous
+			? previous.source?.grouped
+				? bilibiliVideoDisplayTitle( previous.source.title, previous.title )
+				: previous.title
+			: '';
 		this.nextButton.disabled = ! next;
-		this.nextButton.setAttribute( 'aria-label', next ? `下一集：${ next.title }（${ nextIndex + 1 }/${ length }） · 快捷键 ]` : '没有其他视频' );
+		this.nextButton.setAttribute( 'aria-label', next ? `下一集：${ nextTitle }（${ nextIndex + 1 }/${ length }） · 快捷键 ]` : '没有其他视频' );
 		this.previousButton.disabled = ! previous;
-		this.previousButton.setAttribute( 'aria-label', previous ? `上一集：${ previous.title }（${ previousIndex + 1 }/${ length }）` : '没有其他视频' );
+		this.previousButton.setAttribute( 'aria-label', previous ? `上一集：${ previousTitle }（${ previousIndex + 1 }/${ length }）` : '没有其他视频' );
 
 	}
 

@@ -1028,7 +1028,9 @@ function createMainWindow( rendererUrl ) {
 					await new Promise(resolveWait => setTimeout(resolveWait, 250));
 					const initialWidth = window.innerWidth;
 					const initialHeight = window.innerHeight;
-					const resizeDelta = -120;
+					// Smoke writes its resized width back to the shared window state. Keep the
+					// repeatable test above both the 320px floor and the >400px expansion check.
+					const resizeDelta = initialWidth < 560 ? 120 : -120;
 					window.anchorTv.beginWindowResize('right', 1000);
 					window.anchorTv.updateWindowResize(1000 + resizeDelta);
 					window.anchorTv.endWindowResize();
@@ -1087,6 +1089,11 @@ function createMainWindow( rendererUrl ) {
 					const unitPx = Number.parseFloat(tvStyle.getPropertyValue('--tw-u')) || 1;
 					const tvBorderRadius = Number.parseFloat(tvStyle.borderTopLeftRadius) || 0;
 					const expectedBorderRadius = Math.abs(tvBorderRadius - 9 * unitPx) <= 1;
+					const pausedBeforeDoubleClick = tv.playbackState.paused;
+					tv._handleElectronMessage({ type: 'player-toggle-playback' });
+					const pausedAfterFirstDoubleClick = tv.playbackState.paused;
+					tv._handleElectronMessage({ type: 'player-toggle-playback' });
+					const pausedAfterSecondDoubleClick = tv.playbackState.paused;
 					tv.setCurtainHeight(0);
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const topCurtainElement = document.elementFromPoint(tvRect.left + tvRect.width / 2, tvRect.top + 1);
@@ -1130,6 +1137,42 @@ function createMainWindow( rendererUrl ) {
 					const menuRect = menu?.getBoundingClientRect();
 					const menuHit = hitAt(menuRect);
 					const menuClickable = Boolean(menuHit?.closest?.('.anchor-tv-video-list'));
+					const collectionGroup = menu?.querySelector('.anchor-tv-video-list-group');
+					const collectionButton = collectionGroup?.querySelector('.anchor-tv-video-list-group-button');
+					const collectionChildren = collectionGroup?.querySelector('.anchor-tv-video-list-children');
+					const collectionItem = collectionChildren?.querySelector('.anchor-tv-video-list-item');
+					const collectionCount = collectionButton?.querySelector('.anchor-tv-video-list-count');
+					const collectionChevron = collectionButton?.querySelector('.anchor-tv-video-list-chevron');
+					const collectionCountRect = collectionCount?.getBoundingClientRect();
+					const collectionChevronRect = collectionChevron?.getBoundingClientRect();
+					const collectionMetaAligned = Boolean(collectionCountRect && collectionChevronRect
+						&& Math.abs(
+							(collectionCountRect.top + collectionCountRect.height / 2)
+							- (collectionChevronRect.top + collectionChevronRect.height / 2),
+						) <= 1);
+					const collectionCollapsedByDefault = collectionButton?.getAttribute('aria-expanded') === 'false'
+						&& Boolean(collectionChildren?.hidden);
+					const collectionCountMatches = Number(collectionCount?.textContent)
+						=== collectionChildren?.querySelectorAll('.anchor-tv-video-list-item').length;
+					const collectionTitleBefore = tv.currentVideoTitle();
+					const collectionGroupTitle = collectionButton?.querySelector('.anchor-tv-video-list-title')?.textContent || '';
+					const collectionItemTitle = collectionItem?.querySelector('.anchor-tv-video-list-title')?.textContent || '';
+					collectionButton?.click();
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					const collectionExpanded = collectionButton?.getAttribute('aria-expanded') === 'true'
+						&& Boolean(collectionChildren && !collectionChildren.hidden);
+					const collectionExpandKeptListOpen = Boolean(menu && !menu.hidden);
+					const collectionExpandDidNotPlay = tv.currentVideoTitle() === collectionTitleBefore;
+					collectionItem?.click();
+					await new Promise(resolveWait => setTimeout(resolveWait, 80));
+					const collectionItemStartedPlayback = Boolean(menu?.hidden);
+					const collectionCompositeTitle = tv.currentVideoTitle();
+					const expectedCollectionTitle = collectionItemTitle.startsWith(collectionGroupTitle)
+						? collectionItemTitle
+						: collectionGroupTitle + collectionItemTitle;
+					const collectionTitleCombined = collectionCompositeTitle === expectedCollectionTitle;
+					picker?.click();
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					tv.screen.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const listClosesOnTvClick = Boolean(menu?.hidden);
@@ -1184,6 +1227,9 @@ function createMainWindow( rendererUrl ) {
 						ctrlHExited,
 						escapeExited,
 						removedShortcutsIgnored,
+						pausedBeforeDoubleClick,
+						pausedAfterFirstDoubleClick,
+						pausedAfterSecondDoubleClick,
 						dragRatio: dragRect && tvRect.height ? dragRect.height / tvRect.height * 100 : 0,
 						dragAlignsPlayerTop,
 						dragAppRegion: dragStyle?.getPropertyValue('-webkit-app-region')?.trim() || '',
@@ -1218,6 +1264,15 @@ function createMainWindow( rendererUrl ) {
 						pickerHitTag,
 						pickerOpen,
 						menuClickable,
+						collectionCollapsedByDefault,
+						collectionCountMatches,
+						collectionMetaAligned,
+						collectionExpanded,
+						collectionExpandKeptListOpen,
+						collectionExpandDidNotPlay,
+						collectionItemStartedPlayback,
+						collectionTitleCombined,
+						collectionCompositeTitle,
 						listClosesOnTvClick,
 						listClosesOnPlayerClick,
 						cinematicQualityLabel,
@@ -1312,6 +1367,8 @@ function createMainWindow( rendererUrl ) {
 					&& !expanded.fullscreenWithoutClick
 					&& expanded.ctrlHEntered && expanded.ctrlHExited && expanded.escapeExited
 					&& expanded.removedShortcutsIgnored
+					&& expanded.pausedAfterFirstDoubleClick !== expanded.pausedBeforeDoubleClick
+					&& expanded.pausedAfterSecondDoubleClick === expanded.pausedBeforeDoubleClick
 					&& expanded.dragAlignsPlayerTop && expanded.dragAppRegion === 'drag'
 					&& expanded.dragCursor === 'grab'
 					&& expanded.leftResizeCursor === 'ew-resize' && expanded.rightResizeCursor === 'ew-resize'
@@ -1329,6 +1386,11 @@ function createMainWindow( rendererUrl ) {
 					&& expanded.afterFullscreen && expanded.pickerIcon
 					&& expanded.pickerHitTarget
 					&& expanded.pickerOpen && expanded.menuClickable
+					&& expanded.collectionCollapsedByDefault && expanded.collectionCountMatches
+					&& expanded.collectionMetaAligned
+					&& expanded.collectionExpanded && expanded.collectionExpandKeptListOpen
+					&& expanded.collectionExpandDidNotPlay && expanded.collectionItemStartedPlayback
+					&& expanded.collectionTitleCombined
 					&& expanded.listClosesOnTvClick && expanded.listClosesOnPlayerClick
 					&& expanded.cinematicQualityLabel === '1080P' && expanded.cinematicQualitySelected
 					&& inputLockShortcut && lockedByShortcutTarget && ! unlockedByShortcutTarget

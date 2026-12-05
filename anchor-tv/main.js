@@ -1,4 +1,9 @@
-import { BilibiliWindow, bilibiliVideoPlaylist, videoSourceKey } from '../src/ui/BilibiliWindow.js';
+import {
+	BilibiliWindow,
+	bilibiliVideoPlaylist,
+	groupBilibiliVideoPlaylist,
+	videoSourceKey,
+} from '../src/ui/BilibiliWindow.js';
 import { bilibiliDefaultSource, EMPTY_BILIBILI_CONFIG } from '../src/ui/BilibiliConfig.js';
 import { loadBilibiliConfig, subscribeBilibiliConfig } from '../src/ui/BilibiliConfigClient.js';
 import { icon } from '../src/ui/icons.js';
@@ -9,6 +14,8 @@ const smokeMode = new URLSearchParams( globalThis.location?.search || '' ).has( 
 let config = EMPTY_BILIBILI_CONFIG;
 let configUnsubscribe = null;
 let inputLocked = false;
+let pickerGroupId = 0;
+const expandedPickerGroups = new Set();
 
 try {
 
@@ -203,7 +210,9 @@ function buildPicker() {
 			if ( nextOpen ) {
 
 				syncPicker();
-				menu.querySelector( '.is-current' )?.focus( { preventScroll: true } );
+				( menu.querySelector( '.anchor-tv-video-list-children:not([hidden]) .anchor-tv-video-list-item.is-current' )
+					|| menu.querySelector( '.anchor-tv-video-list-group-button.is-current' ) )
+					?.focus( { preventScroll: true } );
 
 			}
 
@@ -395,34 +404,105 @@ function applyInputLockState( locked ) {
 function rebuildPicker() {
 
 	const entries = bilibiliVideoPlaylist( config.sources );
-	const items = entries.map( ( entry, index ) => {
+	const groups = groupBilibiliVideoPlaylist( entries );
+	const availableKeys = new Set( groups.filter( group => group.collection ).map( group => group.sourceKey ) );
+	for ( const sourceKey of expandedPickerGroups ) {
 
-		const button = document.createElement( 'button' );
-		button.type = 'button';
-		button.className = 'anchor-tv-video-list-item';
-		button.setAttribute( 'role', 'menuitem' );
-		const number = document.createElement( 'span' );
-		number.className = 'anchor-tv-video-list-index';
-		number.textContent = String( index + 1 ).padStart( 2, '0' );
-		const title = document.createElement( 'span' );
-		title.className = 'anchor-tv-video-list-title';
-		title.textContent = entry.title;
-		button.append( number, title );
-		button.source = entry.source;
-		button.itemIndex = entry.itemIndex;
-		button.sourceKey = entry.sourceKey;
-		button.addEventListener( 'click', event => {
+		if ( ! availableKeys.has( sourceKey ) ) expandedPickerGroups.delete( sourceKey );
 
-			event.stopPropagation();
-			picker.setOpen( false );
-			tv.selectSource( entry.source, { itemIndex: entry.itemIndex } );
-
-		} );
-		return button;
-
-	} );
+	}
+	const items = groups.map( createPickerGroup );
 	picker.menu.replaceChildren( ...items );
 	syncPicker();
+
+}
+
+function createPlayablePickerButton( entry, index, { child = false } = {} ) {
+
+	const button = document.createElement( 'button' );
+	button.type = 'button';
+	button.className = child
+		? 'anchor-tv-video-list-item is-child'
+		: 'anchor-tv-video-list-item';
+	button.setAttribute( 'role', 'menuitem' );
+	const number = document.createElement( 'span' );
+	number.className = 'anchor-tv-video-list-index';
+	number.textContent = String( index + 1 ).padStart( 2, '0' );
+	const title = document.createElement( 'span' );
+	title.className = 'anchor-tv-video-list-title';
+	title.textContent = entry.title;
+	button.append( number, title );
+	button.source = entry.source;
+	button.itemIndex = entry.itemIndex;
+	button.sourceKey = entry.sourceKey;
+	button.addEventListener( 'click', event => {
+
+		event.stopPropagation();
+		picker.setOpen( false );
+		tv.selectSource( entry.source, { itemIndex: entry.itemIndex } );
+
+	} );
+	return button;
+
+}
+
+function createPickerGroup( group, index ) {
+
+	if ( ! group.collection ) return createPlayablePickerButton( group.entries[ 0 ], index );
+	const wrapper = document.createElement( 'div' );
+	wrapper.className = 'anchor-tv-video-list-group';
+	wrapper.sourceKey = group.sourceKey;
+	const panelId = `anchor-tv-video-group-${ ++ pickerGroupId }`;
+	const button = document.createElement( 'button' );
+	button.type = 'button';
+	button.className = 'anchor-tv-video-list-group-button';
+	button.setAttribute( 'role', 'menuitem' );
+	button.setAttribute( 'aria-expanded', 'false' );
+	button.setAttribute( 'aria-controls', panelId );
+	button.setAttribute( 'aria-label', `${ group.title }，${ group.entries.length } 个视频` );
+	button.sourceKey = group.sourceKey;
+	const number = document.createElement( 'span' );
+	number.className = 'anchor-tv-video-list-index';
+	number.textContent = String( index + 1 ).padStart( 2, '0' );
+	const title = document.createElement( 'span' );
+	title.className = 'anchor-tv-video-list-title';
+	title.textContent = group.title;
+	const count = document.createElement( 'span' );
+	count.className = 'anchor-tv-video-list-count';
+	count.setAttribute( 'aria-hidden', 'true' );
+	count.textContent = String( group.entries.length );
+	const chevron = document.createElement( 'span' );
+	chevron.className = 'anchor-tv-video-list-chevron';
+	chevron.setAttribute( 'aria-hidden', 'true' );
+	const meta = document.createElement( 'span' );
+	meta.className = 'anchor-tv-video-list-meta';
+	meta.append( count, chevron );
+	button.append( number, title, meta );
+	const panel = document.createElement( 'div' );
+	panel.id = panelId;
+	panel.className = 'anchor-tv-video-list-children';
+	panel.setAttribute( 'role', 'group' );
+	panel.setAttribute( 'aria-label', group.title );
+	panel.replaceChildren( ...group.entries.map( ( entry, itemIndex ) =>
+		createPlayablePickerButton( entry, itemIndex, { child: true } ) ) );
+	const setExpanded = expanded => {
+
+		button.setAttribute( 'aria-expanded', String( expanded ) );
+		panel.hidden = ! expanded;
+		wrapper.classList.toggle( 'is-expanded', expanded );
+		if ( expanded ) expandedPickerGroups.add( group.sourceKey );
+		else expandedPickerGroups.delete( group.sourceKey );
+
+	};
+	button.addEventListener( 'click', event => {
+
+		event.stopPropagation();
+		setExpanded( button.getAttribute( 'aria-expanded' ) !== 'true' );
+
+	} );
+	wrapper.append( button, panel );
+	setExpanded( expandedPickerGroups.has( group.sourceKey ) );
+	return wrapper;
 
 }
 
@@ -435,6 +515,14 @@ function syncPicker() {
 		item.classList.toggle( 'is-current', active );
 		if ( active ) item.setAttribute( 'aria-current', 'true' );
 		else item.removeAttribute( 'aria-current' );
+
+	}
+	for ( const group of picker.menu.querySelectorAll( '.anchor-tv-video-list-group' ) ) {
+
+		const button = group.querySelector( '.anchor-tv-video-list-group-button' );
+		const active = group.sourceKey === sourceKey
+			&& Boolean( group.querySelector( '.anchor-tv-video-list-item.is-current' ) );
+		button?.classList.toggle( 'is-current', active );
 
 	}
 

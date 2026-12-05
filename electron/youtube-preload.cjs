@@ -358,7 +358,7 @@ function installVideoClickGuard() {
 		if ( ! videoSurface( event.target ) ) return;
 		event.preventDefault();
 		event.stopImmediatePropagation();
-		send( 'player-focus' );
+		send( event.type === 'dblclick' ? 'player-toggle-playback' : 'player-focus' );
 		window.focus();
 
 	};

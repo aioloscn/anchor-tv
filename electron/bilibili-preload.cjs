@@ -457,6 +457,15 @@ function installVideoClickGuard() {
 		window.focus();
 
 	}, true );
+	document.addEventListener( 'dblclick', ( event ) => {
+
+		if ( ! videoSurface( event.target ) ) return;
+		event.preventDefault();
+		event.stopImmediatePropagation();
+		send( 'player-toggle-playback' );
+		window.focus();
+
+	}, true );
 
 }
 
