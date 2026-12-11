@@ -108,7 +108,8 @@ function loadPlaybackState() {
 		const value = JSON.parse( globalThis.localStorage?.getItem( PLAYBACK_STATE_KEY ) || 'null' );
 		if ( ! value || typeof value !== 'object' || value.version !== 1 ) return null;
 		if ( typeof value.sourceKey !== 'string' || ! value.sourceKey ) return null;
-		if ( value.platform !== 'bilibili' && value.platform !== 'youtube' ) return null;
+		if ( value.platform !== 'bilibili' && value.platform !== 'local' ) return null;
+		if ( value.platform === 'local' && typeof value.localPath !== 'string' ) return null;
 		const positionSeconds = Number( value.positionSeconds );
 		if ( ! Number.isFinite( positionSeconds ) || positionSeconds < 0 ) return null;
 		return {
@@ -130,8 +131,8 @@ function findPlaybackEntry( state, sources ) {
 	if ( ! state ) return null;
 	const entries = bilibiliVideoPlaylist( sources );
 	const sourceEntries = entries.filter( ( entry ) => entry.sourceKey === state.sourceKey && entry.platform === state.platform );
-	const exact = sourceEntries.find( ( entry ) => state.platform === 'youtube'
-		? Boolean( state.videoId && entry.videoId === state.videoId )
+	const exact = sourceEntries.find( ( entry ) => state.platform === 'local'
+		? Boolean( state.localPath && entry.localPath === state.localPath )
 		: Boolean( state.bvid && entry.bvid === state.bvid && entry.page === Number( state.page ) ) );
 	if ( exact ) return exact;
 	if ( state.itemIndex !== null ) return sourceEntries.find( ( entry ) => entry.itemIndex === state.itemIndex ) || null;

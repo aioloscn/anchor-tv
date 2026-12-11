@@ -15,11 +15,15 @@ let config = {
 	preferredQuality: 80,
 	requestQuality: true,
 	playbackId: 0,
+	volume: 1,
+	volumePercent: 100,
+	muted: false,
 };
 let video = null;
 let attachedToken = 0;
 let observer = null;
 let scanTimer = 0;
+let mutationScanTimer = 0;
 let lastStateAt = 0;
 let advanced = false;
 let startApplied = false;
@@ -29,6 +33,7 @@ let subtitleTimer = 0;
 let lastManualSeekAt = 0;
 let observedVideoKey = null;
 let listLoopDisabled = false;
+let expectedActualVolume = null;
 
 // Bilibili persists its internal player switches as base64 values. Disable only
 // the optional P2P loader while keeping the normal CDN/XHR playback path. Apply
@@ -99,6 +104,36 @@ function finiteTime( value ) {
 
 }
 
+function configuredVolume( value, fallback = 1 ) {
+
+	const number = Number( value );
+	return Number.isFinite( number ) ? Math.max( 0, Math.min( 1, number ) ) : fallback;
+
+}
+
+function configuredVolumePercent( value, fallback = 100 ) {
+
+	const number = Number( value );
+	return Number.isFinite( number ) ? Math.max( 0, Math.min( 100, number ) ) : fallback;
+
+}
+
+function effectiveVolume() {
+
+	return config.muted ? 0 : config.volume * config.volumePercent / 100;
+
+}
+
+function applyAudioPreferences() {
+
+	if ( ! video ) return;
+	const actual = effectiveVolume();
+	expectedActualVolume = actual;
+	video.volume = actual;
+	video.muted = Boolean( config.muted ) || config.volume === 0;
+
+}
+
 function activeEnd() {
 
 	const configured = finiteTime( config.endSeconds );
@@ -154,8 +189,10 @@ function currentState( extra = {} ) {
 		paused: video.paused,
 		ended: video.ended,
 		readyState: video.readyState,
-		muted: video.muted || video.volume === 0,
-		volume: video.volume,
+		muted: Boolean( config.muted ) || config.volume === 0,
+		volume: config.volume,
+		volumePercent: config.volumePercent,
+		effectiveVolume: effectiveVolume(),
 		quality: currentQuality(),
 		...extra,
 	};
@@ -297,6 +334,7 @@ function attachVideo( next ) {
 	if ( ! next || next === video ) return;
 	video = next;
 	video.loop = false;
+	applyAudioPreferences();
 	enforceSinglePlayback();
 	if ( observedVideoKey === null ) observedVideoKey = currentVideoKey();
 	const token = ++ attachedToken;
@@ -314,6 +352,23 @@ function attachVideo( next ) {
 				maybeApplyStart();
 				maybePlay();
 				scheduleQuality();
+
+			} else if ( name === 'volumechange' ) {
+
+				const actual = configuredVolume( video.volume, 0 );
+				const expected = expectedActualVolume;
+				expectedActualVolume = null;
+				if ( expected === null || Math.abs( actual - expected ) > 0.002 ) {
+
+					config.volume = actual;
+					config.muted = Boolean( video.muted );
+					applyAudioPreferences();
+
+				} else {
+
+					config.muted = Boolean( video.muted );
+
+				}
 
 			} else if ( name === 'ended' ) {
 
@@ -382,6 +437,13 @@ function scanVideo() {
 	enforceFawkesP2PDisabled();
 	enforceSinglePlayback();
 	stripPlayerTitles();
+
+}
+
+function scheduleScanVideo() {
+
+	clearTimeout( mutationScanTimer );
+	mutationScanTimer = setTimeout( scanVideo, 250 );
 
 }
 
@@ -472,6 +534,11 @@ function installVideoClickGuard() {
 function installPlayerShortcutBridge() {
 
 	const forwardedCodes = new Set( [
+		'ArrowLeft',
+		'ArrowRight',
+		'ArrowUp',
+		'ArrowDown',
+		'Space',
 		'BracketRight',
 	] );
 	document.addEventListener( 'keydown', ( event ) => {
@@ -511,7 +578,7 @@ function boot() {
 	observer?.disconnect();
 	if ( document.body ) {
 
-		observer = new MutationObserver( scanVideo );
+		observer = new MutationObserver( scheduleScanVideo );
 		observer.observe( document.body, { childList: true, subtree: true } );
 
 	}
@@ -546,6 +613,9 @@ ipcRenderer.on( COMMAND_CHANNEL, ( _event, command ) => {
 			preferredQuality: Number.isFinite( Number( command.preferredQuality ) ) ? Number( command.preferredQuality ) : 80,
 			requestQuality: command.requestQuality !== false,
 			playbackId: Number.isFinite( Number( command.playbackId ) ) ? Number( command.playbackId ) : 0,
+			volume: configuredVolume( command.volume, config.volume ),
+			volumePercent: configuredVolumePercent( command.volumePercent, 100 ),
+			muted: command.muted === undefined ? config.muted : Boolean( command.muted ),
 		};
 		advanced = false;
 		startApplied = false;
@@ -553,6 +623,7 @@ ipcRenderer.on( COMMAND_CHANNEL, ( _event, command ) => {
 		qualityRequested = false;
 		if ( video ) {
 
+			applyAudioPreferences();
 			maybeApplyStart();
 			maybePlay();
 			scheduleQuality();
@@ -576,24 +647,26 @@ ipcRenderer.on( COMMAND_CHANNEL, ( _event, command ) => {
 	}
 	if ( command.type === 'mute' ) {
 
-		if ( video ) {
-
-			video.muted = Boolean( command.muted );
-			if ( ! video.muted && video.volume === 0 ) video.volume = 0.6;
-
-		}
+		config.muted = Boolean( command.muted );
+		if ( ! config.muted && config.volume === 0 ) config.volume = 0.6;
+		applyAudioPreferences();
 		return;
 
 	}
 	if ( command.type === 'volume' ) {
 
 		const volume = Math.max( 0, Math.min( 1, Number( command.volume ) || 0 ) );
-		if ( video ) {
+		config.volume = volume;
+		if ( volume > 0 ) config.muted = false;
+		applyAudioPreferences();
+		return;
 
-			video.volume = volume;
-			if ( volume > 0 ) video.muted = false;
+	}
+	if ( command.type === 'volume-percent' ) {
 
-		}
+		config.volumePercent = configuredVolumePercent( command.volumePercent, 100 );
+		applyAudioPreferences();
+		emitState( true );
 		return;
 
 	}

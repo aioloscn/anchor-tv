@@ -1,11 +1,15 @@
 const BVID_RE = /BV[0-9A-Za-z]+/;
-const YOUTUBE_VIDEO_ID_RE = /^[0-9A-Za-z_-]{11}$/;
-const YOUTUBE_PLAYLIST_ID_RE = /^[0-9A-Za-z_-]{12,128}$/;
-const VIDEO_PLATFORMS = new Set( [ 'bilibili', 'youtube' ] );
+const VIDEO_PLATFORMS = new Set( [ 'bilibili', 'local' ] );
 const object = value => value !== null && typeof value === 'object' && ! Array.isArray( value );
 const string = value => value === undefined || value === null || typeof value === 'string';
+const nonEmptyString = value => typeof value === 'string' && value.trim().length > 0;
 
-export const EMPTY_BILIBILI_CONFIG = Object.freeze( { version: 1, defaultVideo: '', sources: [] } );
+export const EMPTY_BILIBILI_CONFIG = Object.freeze( {
+	version: 1,
+	defaultVideo: '',
+	volume: 100,
+	sources: [],
+} );
 
 export function normalizeVideoPlatform( value ) {
 
@@ -14,56 +18,12 @@ export function normalizeVideoPlatform( value ) {
 
 }
 
-export function youtubePlaylistId( value ) {
+export function configuredVolumePercent( value, fallback = 100 ) {
 
-	if ( typeof value !== 'string' || ! value.trim() ) return null;
-	const raw = value.trim();
-	if ( YOUTUBE_PLAYLIST_ID_RE.test( raw ) ) return raw;
-	try {
-
-		const url = new URL( raw );
-		const playlistId = url.searchParams.get( 'list' ) || '';
-		return YOUTUBE_PLAYLIST_ID_RE.test( playlistId ) ? playlistId : null;
-
-	} catch {
-
-		return null;
-
-	}
-
-}
-
-export function youtubeVideoId( value ) {
-
-	if ( typeof value !== 'string' || ! value.trim() ) return null;
-	const raw = value.trim();
-	if ( YOUTUBE_VIDEO_ID_RE.test( raw ) ) return raw;
-	let url;
-	try {
-
-		url = new URL( raw );
-
-	} catch {
-
-		return null;
-
-	}
-	const host = url.hostname.toLowerCase().replace( /^www\./, '' );
-	if ( host === 'youtu.be' ) {
-
-		const videoId = url.pathname.split( '/' ).filter( Boolean )[ 0 ] || '';
-		return YOUTUBE_VIDEO_ID_RE.test( videoId ) ? videoId : null;
-
-	}
-	if ( host !== 'youtube.com' && host !== 'youtube-nocookie.com' && host !== 'm.youtube.com' && host !== 'music.youtube.com' ) {
-
-		return null;
-
-	}
-	const queryVideoId = url.searchParams.get( 'v' ) || '';
-	if ( YOUTUBE_VIDEO_ID_RE.test( queryVideoId ) ) return queryVideoId;
-	const pathVideoId = url.pathname.match( /^\/(?:embed|shorts|live)\/([0-9A-Za-z_-]{11})(?:\/|$)/ )?.[ 1 ] || '';
-	return YOUTUBE_VIDEO_ID_RE.test( pathVideoId ) ? pathVideoId : null;
+	if ( value === undefined || value === null || String( value ).trim() === '' ) return fallback;
+	const percent = Number( value );
+	if ( ! Number.isFinite( percent ) ) return fallback;
+	return Math.round( Math.max( 0, Math.min( 100, percent ) ) * 1000 ) / 1000;
 
 }
 
@@ -72,13 +32,13 @@ export function normalizeBilibiliConfig( value ) {
 
 	if ( ! object( value ) || ! Array.isArray( value.sources ) || value.sources.length > 500 ) return null;
 	if ( ! string( value.defaultVideo ) ) return null;
+	const volume = configuredVolumePercent( value.volume ?? value.volumePercent, 100 );
 	const sources = [];
 	for ( const raw of value.sources ) {
 
 		if ( ! object( raw ) || ! string( raw.id ) || ! string( raw.title ) || ! string( raw.url ) || ! string( raw.bvid )
+			|| ! string( raw.path )
 			|| raw.platform !== undefined && typeof raw.platform !== 'string'
-			|| raw.videoId !== undefined && ! string( raw.videoId )
-			|| raw.playlistId !== undefined && ! string( raw.playlistId )
 			|| raw.display !== undefined && typeof raw.display !== 'boolean'
 			|| raw.parts !== undefined && ! Array.isArray( raw.parts )
 			|| raw.items !== undefined && ! Array.isArray( raw.items ) ) return null;
@@ -92,6 +52,7 @@ export function normalizeBilibiliConfig( value ) {
 			title: raw.title ?? '',
 			url: raw.url ?? '',
 			bvid: raw.bvid ?? '',
+			volume: configuredVolumePercent( raw.volume ?? raw.volumePercent, volume ),
 			parts: raw.parts?.map( part => ( object( part ) ? { ...part } : part ) ),
 			items: raw.items?.map( item => ( object( item ) ? { ...item } : item ) ),
 		};
@@ -99,32 +60,24 @@ export function normalizeBilibiliConfig( value ) {
 		if ( source.items?.some( item => object( item )
 			&& ( item.page !== undefined && ! Number.isSafeInteger( Number( item.page ) )
 				|| ! string( item.bvid ) || ! string( item.url ) || ! string( item.title )
-				|| item.videoId !== undefined && ! string( item.videoId )
-				|| item.playlistId !== undefined && ! string( item.playlistId ) ) ) ) return null;
+				|| ! string( item.path ) ) ) ) return null;
 		if ( source.parts?.some( part => object( part )
 			&& part.display !== undefined && typeof part.display !== 'boolean' ) ) return null;
 		if ( source.items?.some( item => object( item )
 			&& item.display !== undefined && typeof item.display !== 'boolean' ) ) return null;
-		if ( platform === 'youtube' && source.items?.some( item => {
+		if ( platform === 'local' ) {
 
-			if ( ! object( item ) ) return true;
-			const videoId = youtubeVideoId( item.videoId || item.url || '' );
-			return item.videoId !== undefined && ! videoId;
-
-		} ) ) return null;
-		if ( platform === 'youtube' ) {
-
-			const hasPlaylist = Boolean( youtubePlaylistId( source.playlistId || source.url || '' ) );
-			const hasVideo = Boolean( youtubeVideoId( source.videoId || source.url || '' ) );
-			const hasItemVideo = source.items?.some( item => object( item )
-				&& Boolean( youtubeVideoId( item.videoId || item.url || '' ) ) ) || false;
-			if ( ! hasPlaylist && ! hasVideo && ! hasItemVideo ) return null;
+			const sourcePath = nonEmptyString( source.path );
+			const itemPaths = source.items?.filter( object ) || [];
+			if ( source.items?.some( item => ! object( item ) ) ) return null;
+			if ( ! sourcePath && ! itemPaths.some( item => nonEmptyString( item.path ) ) ) return null;
+			if ( itemPaths.some( item => ! nonEmptyString( item.path ) && ! sourcePath ) ) return null;
 
 		}
 		sources.push( source );
 
 	}
-	return { version: 1, defaultVideo: value.defaultVideo ?? '', sources };
+	return { version: 1, defaultVideo: value.defaultVideo ?? '', volume, sources };
 
 }
 
@@ -156,15 +109,17 @@ export function findBilibiliVideoSource( selector, sources = [] ) {
 	const requestedBvid = value.match( BVID_RE )?.[ 0 ];
 	return sources.find( source => {
 
-		if ( source.id === value || source.url === value || source.bvid === value ) return true;
+		if ( source.id === value || source.url === value || source.bvid === value || source.path === value ) return true;
 		const sourceBvid = source.bvid || source.url?.match?.( BVID_RE )?.[ 0 ];
 		return Boolean( requestedBvid && sourceBvid === requestedBvid );
 
-	} ) || {
-		id: 'custom',
-		url: value,
-		platform: youtubePlaylistId( value ) || youtubeVideoId( value ) ? 'youtube' : 'bilibili',
-	};
+	} ) || ( /^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test( value )
+		? { id: 'custom', url: '', path: value, platform: 'local' }
+		: {
+			id: 'custom',
+			url: value,
+			platform: 'bilibili',
+		} );
 
 }
 

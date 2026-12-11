@@ -350,8 +350,7 @@ body {
 .anchor-tv-window.is-input-locked .anchor-tv-resize-handle,
 .anchor-tv-window.is-input-locked .gm-bili-controls,
 .anchor-tv-window.is-input-locked .gm-bili-progress-edge,
-.anchor-tv-window.is-input-locked .gm-bili-title,
-.anchor-tv-window.is-input-locked .gm-bili-curtain-handle {
+.anchor-tv-window.is-input-locked .gm-bili-title {
 	opacity: 0 !important;
 	visibility: hidden !important;
 	pointer-events: none !important;

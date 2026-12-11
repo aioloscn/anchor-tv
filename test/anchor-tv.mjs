@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { AnchorTvAdapterHost } from '../electron/anchor-tv-adapter-host.mjs';
 import { AnchorTvSnapshotServer } from '../electron/anchor-tv-snapshot-server.mjs';
 import { AnchorTvWindowStateStore } from '../electron/anchor-tv-window-state.mjs';
-import { normalizeBilibiliConfig, youtubePlaylistId, youtubeVideoId } from '../src/ui/BilibiliConfig.js';
+import { configuredVolumePercent, normalizeBilibiliConfig } from '../src/ui/BilibiliConfig.js';
 import {
 	bilibiliQualityFromDimensions,
 	bilibiliQualityLabelFromDimensions,
@@ -13,11 +13,14 @@ import {
 	bilibiliResolvedQuality,
 	bilibiliVideoDisplayTitle,
 	bilibiliVideoPlaylist,
+	configuredCurtain,
+	configuredKeywords,
+	curtainClipPath,
+	curtainHasMasks,
+	effectiveVideoVolume,
 	groupBilibiliVideoPlaylist,
 	videoSourceKey,
-	youtubeEmbedUrl,
 } from '../src/ui/BilibiliWindow.js';
-import { createYouTubePlaylistMiddleware, fetchYouTubePlaylist } from '../tools/youtube-playlist.mjs';
 
 const catalog = normalizeBilibiliConfig( {
 	version: 1,
@@ -52,6 +55,45 @@ assert.equal( bilibiliVideoDisplayTitle( '行尸走肉', 'S1E1' ), '行尸走肉
 	'collection and item titles are concatenated for the player label' );
 assert.equal( bilibiliVideoDisplayTitle( '少年包青天', '第1集' ), '少年包青天第1集',
 	'collection title and localized episode title are concatenated for the player label' );
+const untitledCatalog = normalizeBilibiliConfig( {
+	version: 1,
+	sources: [
+		{
+			url: 'https://www.bilibili.com/video/BV1EZM96kEoa',
+			items: [
+				{ page: 2, title: '枪火', sort: 2 },
+				{ page: 16, title: '意外', sort: 3 },
+			],
+		},
+	],
+} );
+assert.ok( untitledCatalog, 'collections may omit an outer title when every item has a title' );
+const untitledGroups = groupBilibiliVideoPlaylist( bilibiliVideoPlaylist( untitledCatalog.sources ) );
+assert.equal( untitledGroups[ 0 ]?.title, '枪火、意外',
+	'untitled collection headings use every visible item title' );
+assert.deepEqual( untitledGroups[ 0 ]?.entries.map( entry => entry.title ), [ '枪火', '意外' ],
+	'collection entries keep their individual titles' );
+const longUntitledCatalog = normalizeBilibiliConfig( {
+	version: 1,
+	sources: [
+		{
+			url: 'https://www.bilibili.com/video/BV1LONGTITLE',
+			items: [
+				{ page: 1, title: '第一集' },
+				{ page: 2, title: '第二集' },
+				{ page: 3, title: '第三集' },
+				{ page: 4, title: '第四集' },
+			],
+		},
+	],
+} );
+const longUntitledGroup = groupBilibiliVideoPlaylist(
+	bilibiliVideoPlaylist( longUntitledCatalog.sources ),
+)[ 0 ];
+assert.equal( longUntitledGroup?.title, '第一集、第二集…',
+	'untitled collection headings keep complete item titles and add an ellipsis' );
+assert.equal( Array.from( longUntitledGroup?.title || '' ).length, 8,
+	'untitled collection headings never exceed ten characters' );
 assert.equal( bilibiliVideoDisplayTitle( '少年包青天', '少年包青天 EP01' ), '少年包青天 EP01',
 	'avoid duplicating an item title that already contains the collection title' );
 assert.equal( normalizeBilibiliConfig( {
@@ -68,46 +110,111 @@ assert.equal( bilibiliResolvedQuality( null, 80, 0, 0, 80 ), 80,
 assert.equal( bilibiliResolvedQuality( null, null, 1920, 1040, 80 ), 80,
 	'missing qn fields fall back to dimensions instead of Number(null) = 0' );
 
-const platformCatalog = normalizeBilibiliConfig( {
+const volumeCatalog = normalizeBilibiliConfig( {
 	version: 1,
+	volume: 80,
 	sources: [
-		{ id: 'bilibili-default', title: 'Bilibili default', url: 'https://www.bilibili.com/video/BV1xx411c7mD' },
 		{
-			id: 'youtube-playlist',
-			title: 'YouTube playlist',
-			platform: 'youtube',
-			url: 'https://www.youtube.com/playlist?list=PLvpAVnYN4lb37mfTV29H3T--lQ3uNUG-F',
+			title: 'Inherited volume',
+			url: 'https://www.bilibili.com/video/BV1VOLUME01',
+			sort: 10,
+		},
+		{
+			title: 'Source volume',
+			url: 'https://www.bilibili.com/video/BV1VOLUME02',
+			volume: 60,
+			sort: 20,
+		},
+		{
+			title: 'Item volume',
+			url: 'https://www.bilibili.com/video/BV1VOLUME03',
+			items: [
+				{ page: 1, title: 'Inherited', sort: 30 },
+				{ page: 2, title: 'Silent', sort: 31, volume: 0 },
+				{ page: 3, title: 'Clamped', sort: 32, volume: 140 },
+			],
 		},
 	],
 } );
-assert.ok( platformCatalog, 'YouTube sources are accepted without changing Bilibili compatibility' );
-assert.deepEqual( platformCatalog.sources.map( source => source.platform ), [ 'bilibili', 'youtube' ],
+assert.ok( volumeCatalog, 'volume percentages are accepted at catalog, source and item levels' );
+assert.deepEqual(
+	bilibiliVideoPlaylist( volumeCatalog.sources ).map( entry => entry.volumePercent ),
+	[ 80, 60, 80, 0, 100 ],
+	'item volume overrides source volume, which overrides the catalog default',
+);
+assert.equal( configuredVolumePercent( 'invalid', 100 ), 100 );
+assert.equal( effectiveVideoVolume( 1, 80 ), 0.8 );
+assert.equal( effectiveVideoVolume( 0.9, 80 ), 0.72 );
+assert.equal( effectiveVideoVolume( 0.9, 80, true ), 0 );
+
+const platformCatalog = normalizeBilibiliConfig( {
+	version: 1,
+	sources: [
+		{
+			id: 'bilibili-default',
+			title: 'Bilibili default',
+			url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+			sort: 10,
+			keywords: [ '共享关键词', '共享关键词' ],
+			curtain: { top: 10, bottom: 2.5 },
+		},
+		{
+			id: 'local-collection',
+			title: 'Local collection',
+			platform: 'local',
+			sort: 20,
+			keywords: [ '共享关键词' ],
+			curtain: { top: 4 },
+			items: [
+				{
+					title: 'Local part 1',
+					path: 'D:\\Videos\\part-1.mp4',
+					keywords: [ '续集', '修复版' ],
+					curtain: { bottomLeft: { width: 8, height: 8 } },
+				},
+				{ title: 'Local part 2', path: 'D:\\Videos\\part-2.webm' },
+			],
+		},
+	],
+} );
+assert.ok( platformCatalog, 'local sources are accepted without changing Bilibili compatibility' );
+assert.deepEqual( platformCatalog.sources.map( source => source.platform ), [ 'bilibili', 'local' ],
 	'omitted platform defaults to Bilibili' );
 const platformEntries = bilibiliVideoPlaylist( platformCatalog.sources );
-assert.deepEqual( platformEntries.map( entry => entry.platform ), [ 'bilibili', 'youtube' ] );
-assert.equal( platformEntries[ 1 ].playlistId, 'PLvpAVnYN4lb37mfTV29H3T--lQ3uNUG-F' );
-assert.equal( videoSourceKey( {
-	id: 'generated-playlist-id',
-	url: 'https://www.youtube.com/playlist?list=PLvpAVnYN4lb37mfTV29H3T--lQ3uNUG-F',
-} ), 'https://www.youtube.com/playlist?list=PLvpAVnYN4lb37mfTV29H3T--lQ3uNUG-F' );
+assert.deepEqual( platformEntries.map( entry => entry.platform ), [ 'bilibili', 'local', 'local' ] );
+assert.equal( platformEntries[ 1 ].localPath, 'D:\\Videos\\part-1.mp4' );
+assert.equal( platformEntries[ 2 ].localPath, 'D:\\Videos\\part-2.webm' );
+assert.deepEqual( platformEntries[ 0 ].keywords, [ '共享关键词' ] );
+assert.deepEqual( platformEntries[ 1 ].keywords, [ '续集', '修复版' ] );
+assert.deepEqual( platformEntries[ 2 ].keywords, [ '共享关键词' ] );
+assert.equal( platformEntries[ 1 ].curtain.bottomLeft.width, 8 );
+assert.equal( platformEntries[ 2 ].curtain.top, 4 );
+assert.equal( videoSourceKey( platformEntries[ 1 ].source ), 'local-collection' );
+assert.equal( normalizeBilibiliConfig( {
+	version: 1,
+	sources: [ { title: 'Broken local', platform: 'local', items: [ { title: 'Missing path' } ] } ],
+} ), null, 'local collections require a configured filesystem path' );
 const persistedConfig = normalizeBilibiliConfig( JSON.parse(
 	await readFile( new URL( '../config/bilibili-videos.json', import.meta.url ), 'utf8' ),
 ) );
-const persistedYouTube = persistedConfig?.sources.find( ( source ) => source.platform === 'youtube' );
-assert.equal( persistedYouTube?.items?.length, 40, 'the configured YouTube playlist should contain all 40 episodes' );
-assert.equal( persistedYouTube.items[ 0 ].title, '第1集' );
-assert.equal( persistedYouTube.items[ 39 ].title, '第40集' );
-assert.equal( persistedYouTube.items[ 0 ].start, '0:02:02' );
-assert.equal( persistedYouTube.items[ 0 ].end, '0:45:05' );
-const persistedYouTubeEntries = bilibiliVideoPlaylist( persistedConfig.sources )
-	.filter( ( entry ) => entry.sourceKey === persistedYouTube.url );
-assert.equal( persistedYouTubeEntries.length, 40 );
-assert.ok( persistedYouTubeEntries.every( ( entry ) => entry.platform === 'youtube' && entry.videoId ) );
+const persistedLocal = persistedConfig?.sources.find( ( source ) => source.platform === 'local' );
+assert.equal( persistedLocal?.items?.length, 40, 'the configured local collection should contain all 40 episodes' );
+assert.equal( persistedLocal.items[ 0 ].title, '第1集' );
+assert.equal( persistedLocal.items[ 39 ].title, '第40集' );
+assert.match( persistedLocal.items[ 0 ].path, /第1集\.mp4$/ );
+assert.equal( persistedLocal.items[ 0 ].start, '0:02:00' );
+assert.equal( persistedLocal.items[ 0 ].end, '0:44:21' );
+const persistedLocalEntries = bilibiliVideoPlaylist( persistedConfig.sources )
+	.filter( ( entry ) => entry.platform === 'local' );
+assert.equal( persistedLocalEntries.length, 40 );
+assert.ok( persistedLocalEntries.every( ( entry ) => entry.localPath?.endsWith( '.mp4' ) ) );
 const persistedWalkingDead = persistedConfig.sources.find( ( source ) => source.title === '行尸走肉' );
 assert.equal( persistedWalkingDead?.url, 'https://www.bilibili.com/video/BV1qraW65ECz' );
 assert.equal( persistedWalkingDead?.items?.length, 177, 'all 177 Bilibili parts are stored in the collection config' );
-const persistedWalkingDeadGroup = groupBilibiliVideoPlaylist( bilibiliVideoPlaylist( persistedConfig.sources ) )
-	.find( ( group ) => group.source === persistedWalkingDead );
+assert.equal( persistedWalkingDead?.display, false, 'the configured hidden collection stays out of playback navigation' );
+const visibleWalkingDead = { ...persistedWalkingDead, display: true };
+const persistedWalkingDeadGroup = groupBilibiliVideoPlaylist( bilibiliVideoPlaylist( [ visibleWalkingDead ] ) )
+	.find( ( group ) => group.source === visibleWalkingDead );
 assert.equal( persistedWalkingDeadGroup?.collection, true );
 assert.equal( persistedWalkingDeadGroup?.entries.length, 177 );
 assert.equal( persistedWalkingDeadGroup?.entries[ 0 ]?.title, 'S1E1' );
@@ -116,83 +223,21 @@ assert.equal( bilibiliVideoDisplayTitle(
 	persistedWalkingDeadGroup?.title || '',
 	persistedWalkingDeadGroup?.entries[ 0 ]?.title || '',
 ), '行尸走肉S1E1' );
-assert.equal( youtubeVideoId( 'https://youtu.be/dQw4w9WgXcQ?t=10' ), 'dQw4w9WgXcQ' );
-assert.equal( youtubePlaylistId( 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890' ), 'PL1234567890' );
-const embedUrl = new URL( youtubeEmbedUrl( 'dQw4w9WgXcQ', {
-	autoplay: true,
-	startSeconds: 75,
-	origin: 'http://127.0.0.1:5192',
-} ) );
-assert.equal( embedUrl.pathname, '/embed/dQw4w9WgXcQ' );
-assert.equal( embedUrl.searchParams.get( 'autoplay' ), '1' );
-assert.equal( embedUrl.searchParams.get( 'start' ), '75' );
-assert.equal( embedUrl.searchParams.get( 'origin' ), 'http://127.0.0.1:5192' );
-assert.equal( embedUrl.searchParams.get( 'widget_referrer' ), 'http://127.0.0.1:5192' );
-
-const initialData = {
-	metadata: { playlistMetadataRenderer: { title: '测试播放列表' } },
-	contents: {
-		twoColumnWatchNextResults: {
-			playlist: {
-				playlist: {
-					contents: [
-						{
-							playlistVideoRenderer: {
-								videoId: 'dQw4w9WgXcQ',
-								title: { runs: [ { text: '测试剧 EP02' } ] },
-								lengthText: { simpleText: '3:33' },
-							},
-						},
-						{
-							playlistVideoRenderer: {
-								videoId: 'M7lc1UVf-VE',
-								title: { simpleText: '测试剧 EP01' },
-								lengthText: { simpleText: '1:02:03' },
-							},
-						},
-					],
-				},
-			},
-		},
-	},
-};
-const youtubeHtml = `<script>var ytInitialData = ${ JSON.stringify( initialData ) };</script>`;
-const youtubePlaylist = await fetchYouTubePlaylist( 'PL1234567890', {
-	fetchImpl: async () => ( {
-		ok: true,
-		status: 200,
-		text: async () => youtubeHtml,
-	} ),
-} );
-assert.equal( youtubePlaylist.title, '测试播放列表' );
-assert.deepEqual( youtubePlaylist.videos.map( video => video.title ), [ '测试剧 EP01', '测试剧 EP02' ] );
-assert.equal( youtubePlaylist.videos[ 0 ].durationSeconds, 3723 );
-const youtubeMiddleware = createYouTubePlaylistMiddleware( {
-	fetchImpl: async () => ( {
-		ok: true,
-		status: 200,
-		text: async () => youtubeHtml,
-	} ),
-} );
-let middlewareResponse = null;
-await youtubeMiddleware(
-	{ url: '/api/youtube/playlist?list=PL1234567890', method: 'GET' },
-	{
-		writeHead( status ) {
-
-			this.statusCode = status;
-
-		},
-		end( body ) {
-
-			middlewareResponse = { status: this.statusCode, body: JSON.parse( body ) };
-
-		},
-	},
-() => assert.fail( 'YouTube playlist middleware should handle its endpoint' ),
-);
-assert.equal( middlewareResponse?.status, 200 );
-assert.equal( middlewareResponse?.body?.videos?.length, 2 );
+assert.deepEqual( configuredKeywords( '同名电影, 1992，修复版；同名电影' ), [ '同名电影', '1992', '修复版' ] );
+assert.equal( curtainHasMasks( configuredCurtain() ), false, 'unconfigured videos have no default curtain' );
+assert.equal( curtainHasMasks( { top: 10 } ), true );
+assert.equal( curtainHasMasks( { bottomLeft: { width: 8, height: 8 } } ), true );
+assert.equal( curtainHasMasks( { top: 0, bottomLeft: { width: 8, height: 0 } } ), false );
+assert.equal( curtainClipPath( {
+	top: 10,
+	bottom: 5,
+	bottomLeft: { width: 8, height: 8 },
+} ), 'polygon(0% 10%, 100% 10%, 100% 95%, 8% 95%, 8% 87%, 0% 87%)' );
+const persistedBoundary = bilibiliVideoPlaylist( persistedConfig.sources );
+const lastBilibiliIndex = persistedBoundary.findLastIndex( entry => entry.platform === 'bilibili' );
+assert.equal( persistedBoundary[ lastBilibiliIndex ].platform, 'bilibili' );
+assert.equal( persistedBoundary[ lastBilibiliIndex + 1 ].platform, 'local',
+	'previous and next navigation crosses from the last visible Bilibili entry into the local collection' );
 
 const now = 1_800_000_000_000;
 const server = new AnchorTvSnapshotServer( {
@@ -213,6 +258,7 @@ try {
 		fullscreen: false,
 		video: {
 			title: ' 跟踪\n枪火 ',
+			keywords: [ '港片', '跟踪', ' 港片 ', '杜琪峰' ],
 			progressSeconds: 125,
 			durationSeconds: 9000,
 			playing: true,
@@ -222,6 +268,7 @@ try {
 	assert.equal( snapshot.sourceId, 'anchor-tv' );
 	assert.equal( snapshot.sessionId, 'tv-test-session' );
 	assert.equal( snapshot.video.title, '跟踪 枪火' );
+	assert.deepEqual( snapshot.video.keywords, [ '港片', '跟踪', '杜琪峰' ] );
 	assert.equal( snapshot.video.progressSeconds, 125 );
 	assert.equal( snapshot.freshUntilMs, now + 15000 );
 
@@ -307,4 +354,4 @@ try {
 
 }
 
-console.log( 'Anchor TV passed: Bilibili-default platforms, YouTube playlist parsing, catalog display filtering, cinematic quality mapping, current snapshot, explicit close, window position/size persistence with legacy compatibility, adapter failure isolation and removable adapter discovery.' );
+console.log( 'Anchor TV passed: Bilibili and local video catalogs, inherited keywords and curtains, localized clip paths, cinematic quality mapping, keyword snapshots, explicit close, window position/size persistence with legacy compatibility, adapter failure isolation and removable adapter discovery.' );

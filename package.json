@@ -1,7 +1,7 @@
 {
   "name": "anchor-tv",
   "version": "1.0.0",
-  "description": "Standalone always-on-top Bilibili television for the Anchor desktop ecosystem",
+  "description": "Standalone always-on-top Bilibili and local video television for the Anchor desktop ecosystem",
   "main": "electron/anchor-tv-main.mjs",
   "type": "module",
   "private": true,
@@ -10,10 +10,10 @@
     "electron:dev": "electron .",
     "start": "npm run build && electron . --production --create-desktop-shortcut",
     "smoke": "electron . --smoke-test",
+    "smoke:local": "electron . --smoke-test --smoke-local",
     "smoke:production": "npm run build && electron . --production --smoke-test",
     "test": "node test/anchor-tv.mjs",
     "build": "vite build",
-    "smoke:youtube": "electron test/youtube-network-smoke.cjs",
     "preview": "vite preview"
   },
   "devDependencies": {

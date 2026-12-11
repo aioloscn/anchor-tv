@@ -13,36 +13,22 @@ const electronRoot = dirname( fileURLToPath( import.meta.url ) );
 const projectRoot = resolve( electronRoot, '..' );
 const tvPreload = join( electronRoot, 'anchor-tv-preload.cjs' );
 const bilibiliPreload = join( electronRoot, 'bilibili-preload.cjs' );
-const youtubePreload = join( electronRoot, 'youtube-preload.cjs' );
+const localPreload = join( electronRoot, 'local-preload.cjs' );
 const adapterRoot = join( electronRoot, 'anchor-tv-adapters' );
 const trayIconPath = join( electronRoot, 'assets', 'anchor-tv-tray.png' );
 const appIconPath = join( electronRoot, 'assets', 'anchor-tv.ico' );
 const BILIBILI_PARTITION = 'persist:tidewater-bilibili';
-const YOUTUBE_PARTITION = 'persist:anchor-tv-youtube';
+const LOCAL_PARTITION = 'persist:anchor-tv-local';
 const TV_UI_PORT = Number( process.env.ANCHOR_TV_RENDERER_PORT ) || 5192;
 const TV_API_PORT = Number( process.env.ANCHOR_TV_API_PORT ) || 5193;
 const MINI_SIZE = 55;
 const WIDTH_RATIOS = [ 0.34, 0.44, 0.56, 0.72, 0.9 ];
 const production = app.isPackaged || process.argv.includes( '--production' );
 const smokeTest = process.argv.includes( '--smoke-test' );
+const localSmokeTest = smokeTest && process.argv.includes( '--smoke-local' );
 const smokeScreenshot = smokeTest && process.argv.includes( '--smoke-screenshot' );
 const createShortcutRequested = process.argv.includes( '--create-desktop-shortcut' );
 const INPUT_LOCK_ACCELERATOR = 'Control+Alt+T';
-const YOUTUBE_QUALITY_LEVELS = new Set( [
-	'auto', 'highres', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny',
-] );
-const YOUTUBE_QUALITY_LABELS = {
-	auto: '自动',
-	highres: '4320p',
-	hd2160: '2160p',
-	hd1440: '1440p',
-	hd1080: '1080p',
-	hd720: '720p',
-	large: '480p',
-	medium: '360p',
-	small: '240p',
-	tiny: '144p',
-};
 app.setName( 'Anchor TV' );
 app.setPath( 'userData', process.env.ANCHOR_TV_USER_DATA?.trim()
 	|| join( app.getPath( 'appData' ), 'AnchorTV' ) );
@@ -61,6 +47,7 @@ let trayMenu = null;
 let shutdownPromise = null;
 let videoGuest = null;
 let activeGuestPlatform = null;
+let rendererOrigin = '';
 let isQuitting = false;
 let bilibiliTvFullscreen = false;
 let qualityGeneration = 0;
@@ -123,33 +110,16 @@ function isAllowedBilibiliVideo( rawUrl ) {
 
 }
 
-function isYouTubeHost( rawUrl ) {
-
-	try {
-
-		const url = new URL( rawUrl );
-		const host = url.hostname.toLowerCase();
-		return url.protocol === 'https:'
-			&& ( host === 'youtube.com' || host.endsWith( '.youtube.com' )
-				|| host === 'youtube-nocookie.com' || host.endsWith( '.youtube-nocookie.com' ) );
-
-	} catch {
-
-		return false;
-
-	}
-
-}
-
-function isAllowedYouTubeVideo( rawUrl ) {
+function isAllowedLocalVideoSurface( rawUrl ) {
 
 	if ( rawUrl === '' || rawUrl === 'about:blank' ) return true;
+	if ( ! rendererOrigin ) return false;
 	try {
 
 		const url = new URL( rawUrl );
-		return url.protocol === 'https:'
-			&& ( url.hostname === 'www.youtube.com' || url.hostname === 'youtube.com' || url.hostname === 'www.youtube-nocookie.com' )
-			&& url.pathname.startsWith( '/embed/' );
+		return url.protocol === 'http:'
+			&& url.origin === rendererOrigin
+			&& url.pathname === '/anchor-tv/local-player.html';
 
 	} catch {
 
@@ -162,15 +132,15 @@ function isAllowedYouTubeVideo( rawUrl ) {
 function videoPlatformForUrl( rawUrl ) {
 
 	if ( isAllowedBilibiliVideo( rawUrl ) && rawUrl !== '' && rawUrl !== 'about:blank' ) return 'bilibili';
-	if ( isAllowedYouTubeVideo( rawUrl ) && rawUrl !== '' && rawUrl !== 'about:blank' ) return 'youtube';
+	if ( isAllowedLocalVideoSurface( rawUrl ) && rawUrl !== '' && rawUrl !== 'about:blank' ) return 'local';
 	return null;
 
 }
 
 function videoPlatformForPartition( partition ) {
 
-	if ( partition === YOUTUBE_PARTITION ) return 'youtube';
 	if ( partition === BILIBILI_PARTITION ) return 'bilibili';
+	if ( partition === LOCAL_PARTITION ) return 'local';
 	return null;
 
 }
@@ -198,48 +168,13 @@ function configureBilibiliSession() {
 
 }
 
-function localProxyConfiguration() {
+function configureLocalSession() {
 
-	const proxyRules = process.env.HTTPS_PROXY?.trim() || process.env.HTTP_PROXY?.trim() || '';
-	if ( ! proxyRules ) return null;
-	return {
-		proxyRules,
-		proxyBypassRules: 'localhost;127.0.0.1;<local>',
-	};
-
-}
-
-async function configureYouTubeSession() {
-
-	const youtubeSession = session.fromPartition( YOUTUBE_PARTITION );
-	youtubeSession.setUserAgent( bilibiliUserAgent(), 'zh-CN,zh;q=0.9,en;q=0.7' );
-	youtubeSession.setWebRTCIPHandlingPolicy?.( 'disable_non_proxied_udp' );
-	const proxyConfiguration = localProxyConfiguration();
-	if ( proxyConfiguration ) await youtubeSession.setProxy( proxyConfiguration );
-	const rendererOrigin = `http://127.0.0.1:${ TV_UI_PORT }`;
-	youtubeSession.webRequest.onBeforeSendHeaders( {
-		urls: [
-			'https://www.youtube.com/embed/*',
-			'https://youtube.com/embed/*',
-			'https://www.youtube-nocookie.com/embed/*',
-		],
-	}, ( details, callback ) => {
-
-		const requestHeaders = { ...details.requestHeaders };
-		for ( const name of Object.keys( requestHeaders ) ) {
-
-			if ( /^(?:referer|origin)$/i.test( name ) ) delete requestHeaders[ name ];
-
-		}
-		requestHeaders.Referer = `${ rendererOrigin }/anchor-tv/index.html`;
-		requestHeaders.Origin = rendererOrigin;
-		callback( { requestHeaders } );
-
-	} );
-	youtubeSession.setPermissionCheckHandler( () => false );
-	youtubeSession.setPermissionRequestHandler( ( _webContents, _permission, callback ) => callback( false ) );
-	youtubeSession.on( 'will-download', event => event.preventDefault() );
-	return youtubeSession;
+	const localSession = session.fromPartition( LOCAL_PARTITION );
+	localSession.setPermissionCheckHandler( () => false );
+	localSession.setPermissionRequestHandler( ( _webContents, _permission, callback ) => callback( false ) );
+	localSession.on( 'will-download', event => event.preventDefault() );
+	return localSession;
 
 }
 
@@ -314,8 +249,8 @@ function installWebviewPolicy( window ) {
 	window.webContents.on( 'will-attach-webview', ( event, webPreferences, params ) => {
 
 		const platform = videoPlatformForUrl( params.src ) || videoPlatformForPartition( params.partition );
-		const allowed = platform === 'youtube'
-			? isAllowedYouTubeVideo( params.src )
+		const allowed = platform === 'local'
+			? isAllowedLocalVideoSurface( params.src )
 			: platform === 'bilibili'
 				? isAllowedBilibiliVideo( params.src )
 				: false;
@@ -327,8 +262,8 @@ function installWebviewPolicy( window ) {
 
 		}
 		delete webPreferences.preloadURL;
-		webPreferences.preload = platform === 'youtube' ? youtubePreload : bilibiliPreload;
-		webPreferences.partition = platform === 'youtube' ? YOUTUBE_PARTITION : BILIBILI_PARTITION;
+		webPreferences.preload = platform === 'local' ? localPreload : bilibiliPreload;
+		webPreferences.partition = platform === 'local' ? LOCAL_PARTITION : BILIBILI_PARTITION;
 		webPreferences.nodeIntegration = false;
 		webPreferences.nodeIntegrationInSubFrames = false;
 		webPreferences.contextIsolation = true;
@@ -340,8 +275,8 @@ function installWebviewPolicy( window ) {
 	window.webContents.on( 'did-attach-webview', ( _event, guest ) => {
 
 		videoGuest = guest;
-		activeGuestPlatform = guest.session === session.fromPartition( YOUTUBE_PARTITION )
-			? 'youtube'
+		activeGuestPlatform = guest.session === session.fromPartition( LOCAL_PARTITION )
+			? 'local'
 			: guest.session === session.fromPartition( BILIBILI_PARTITION )
 				? 'bilibili'
 				: videoPlatformForUrl( guest.getURL() );
@@ -361,6 +296,42 @@ function installWebviewPolicy( window ) {
 
 				event.preventDefault();
 				void window.webContents.executeJavaScript( 'window.__anchorTv?.toggleTvFullscreen?.()' ).catch( () => {} );
+				return;
+
+			}
+			if ( input.type === 'keyDown' && input.control && ! input.alt && ! input.meta
+				&& String( input.key || '' ).toLowerCase() === 'y' ) {
+
+				event.preventDefault();
+				if ( ! input.isAutoRepeat ) {
+
+					void window.webContents.executeJavaScript( 'window.__anchorTv?.toggleCurtain?.()' ).catch( () => {} );
+
+				}
+				return;
+
+			}
+			if ( input.type === 'keyDown' && ! input.control && ! input.alt && ! input.meta ) {
+
+				const code = String( input.code || '' );
+				const key = String( input.key || '' );
+				let command = '';
+				if ( code === 'ArrowLeft' || key === 'ArrowLeft' ) command = 'seekRelative(-5)';
+				else if ( code === 'ArrowRight' || key === 'ArrowRight' ) command = 'seekRelative(5)';
+				else if ( code === 'ArrowUp' || key === 'ArrowUp' ) command = 'adjustVolumeBy(10)';
+				else if ( code === 'ArrowDown' || key === 'ArrowDown' ) command = 'adjustVolumeBy(-10)';
+				else if ( code === 'Space' || key === ' ' ) command = 'togglePlayback()';
+				else if ( code === 'BracketRight' || key === ']' ) command = 'nextPage()';
+				if ( command ) {
+
+					event.preventDefault();
+					if ( ! input.isAutoRepeat || ! command.startsWith( 'togglePlayback' ) ) {
+
+						void window.webContents.executeJavaScript( `window.__anchorTv?.${ command }` ).catch( () => {} );
+
+					}
+
+				}
 
 			}
 
@@ -374,8 +345,8 @@ function installWebviewPolicy( window ) {
 		};
 		const guardNavigation = ( event, url ) => {
 
-			const allowed = activeGuestPlatform === 'youtube'
-				? isAllowedYouTubeVideo( url )
+			const allowed = activeGuestPlatform === 'local'
+				? isAllowedLocalVideoSurface( url )
 				: activeGuestPlatform === 'bilibili' && isAllowedBilibiliVideo( url );
 			if ( allowed ) return;
 			event.preventDefault();
@@ -505,104 +476,6 @@ function setBilibiliQuality( qn ) {
 
 }
 
-function youtubeGuestAvailable() {
-
-	return activeGuestPlatform === 'youtube' && videoGuest && ! videoGuest.isDestroyed();
-
-}
-
-async function getYouTubeQualityState() {
-
-	if ( ! youtubeGuestAvailable() ) return { ok: false, levels: [], quality: null, label: '', error: 'YouTube 播放器尚未加载' };
-	return videoGuest.executeJavaScript( `(() => {
-		const player = document.getElementById( 'movie_player' ) || window.player;
-		if ( ! player ) return { ok: false, levels: [], quality: null, label: '', error: 'YouTube 播放器尚未就绪' };
-		const levels = typeof player.getAvailableQualityLevels === 'function'
-			? player.getAvailableQualityLevels().filter( value => typeof value === 'string' )
-			: [];
-		const quality = typeof player.getPlaybackQuality === 'function' ? player.getPlaybackQuality() : null;
-		const label = typeof player.getPlaybackQualityLabel === 'function' ? player.getPlaybackQualityLabel() : '';
-		return { ok: true, levels, quality, label };
-	})()` );
-
-}
-
-async function setYouTubeQuality( level ) {
-
-	if ( ! youtubeGuestAvailable() ) return { ok: false, error: 'YouTube 播放器尚未加载' };
-	if ( ! YOUTUBE_QUALITY_LEVELS.has( level ) ) return { ok: false, error: '不支持的 YouTube 清晰度' };
-	const expectedLabel = YOUTUBE_QUALITY_LABELS[ level ] || '';
-	return videoGuest.executeJavaScript( `(async () => {
-		const requested = ${ JSON.stringify( level ) };
-		const expectedLabel = ${ JSON.stringify( expectedLabel.toLowerCase() ) };
-		const wait = milliseconds => new Promise( resolveWait => setTimeout( resolveWait, milliseconds ) );
-		const player = document.getElementById( 'movie_player' ) || window.player;
-		if ( ! player ) return { ok: false, error: 'YouTube 播放器尚未就绪' };
-		const snapshot = () => {
-			let levels = [];
-			let quality = null;
-			let label = '';
-			try {
-				levels = typeof player.getAvailableQualityLevels === 'function' ? player.getAvailableQualityLevels() : [];
-			} catch {}
-			try {
-				quality = typeof player.getPlaybackQuality === 'function' ? player.getPlaybackQuality() : null;
-			} catch {}
-			try {
-				label = typeof player.getPlaybackQualityLabel === 'function' ? player.getPlaybackQualityLabel() : '';
-			} catch {}
-			return { levels: Array.isArray( levels ) ? levels : [], quality, label: String( label || '' ) };
-		};
-		const matches = state => requested !== 'auto'
-			&& ( state.quality === requested
-			|| String( state.label || '' ).toLowerCase() === expectedLabel );
-		const initial = snapshot();
-		if ( requested !== 'auto' && ! initial.levels.includes( requested ) ) {
-			return { ok: false, requested, error: '当前视频不提供该清晰度', initial };
-		}
-		if ( matches( initial ) ) return { ok: true, requested, initial, final: initial };
-		try { player.setPlaybackQualityRange?.( requested, requested ); } catch {}
-		try { player.setPlaybackQuality?.( requested ); } catch {}
-		await wait( 650 );
-		let final = snapshot();
-		if ( matches( final ) ) return { ok: true, requested, initial, final, apiApplied: true };
-		const menuItems = () => [ ...document.querySelectorAll( '[role="menuitem"]' ) ];
-		let qualityEntry = menuItems().find( element => /画质|quality/i.test( String( element.innerText || element.getAttribute?.( 'aria-label' ) || '' ) ) );
-		if ( ! qualityEntry && ! menuItems().some( element => String( element.innerText || '' ).trim().toLowerCase() === expectedLabel ) ) {
-			document.querySelector( '.player-settings-icon' )?.click();
-			await wait( 350 );
-			qualityEntry = menuItems().find( element => /画质|quality/i.test( String( element.innerText || element.getAttribute?.( 'aria-label' ) || '' ) ) );
-			qualityEntry?.click();
-			await wait( 350 );
-		}
-		const target = menuItems().find( element => String( element.innerText || '' ).trim().toLowerCase() === expectedLabel )
-			|| ( requested === 'auto' ? menuItems().find( element => /自动|auto/i.test( String( element.innerText || '' ) ) ) : null );
-		target?.click();
-		if ( ! target ) return { ok: false, requested, initial, final, error: 'YouTube 画质菜单中没有该档位' };
-		await wait( 120 );
-		document.dispatchEvent( new KeyboardEvent( 'keydown', {
-			key: 'Escape',
-			code: 'Escape',
-			keyCode: 27,
-			which: 27,
-			bubbles: true,
-			cancelable: true,
-		} ) );
-		const closeButton = [ ...document.querySelectorAll( 'button' ] )
-			.find( element => /^(?:关闭|close)$/i.test( String( element.getAttribute( 'aria-label' ) || element.innerText || '' ).trim() ) );
-		closeButton?.click();
-		await wait( 100 );
-		if ( requested === 'auto' ) return { ok: true, requested, initial, final: snapshot(), menuApplied: true };
-		for ( let attempt = 0; attempt < 12; attempt ++ ) {
-			await wait( 250 );
-			final = snapshot();
-			if ( matches( final ) ) return { ok: true, requested, initial, final, menuApplied: true };
-		}
-		return { ok: false, requested, initial, final, menuApplied: true, error: '播放器没有确认清晰度切换' };
-	})()` );
-
-}
-
 async function waitForRenderer( port ) {
 
 	const url = `http://127.0.0.1:${ port }/anchor-tv/index.html`;
@@ -652,6 +525,334 @@ async function ensureRenderer() {
 	const url = await waitForRenderer( TV_UI_PORT );
 	if ( ! url ) throw new Error( `无法连接 Anchor TV renderer: http://127.0.0.1:${ TV_UI_PORT }` );
 	return url;
+
+}
+
+async function runLocalVideoSmokeTest( window ) {
+
+	const wait = milliseconds => new Promise( resolveWait => setTimeout( resolveWait, milliseconds ) );
+	let tvState = null;
+	for ( let attempt = 0; attempt < 80; attempt ++ ) {
+
+		tvState = await window.webContents.executeJavaScript( `(() => {
+			const tv = window.__anchorTv;
+			if (!tv) return null;
+			const entryIndex = tv.playlist.findIndex(entry => entry.platform === 'local');
+			if (entryIndex < 0) return { ready: false, reason: 'local-entry-missing' };
+			const entry = tv.playlist[entryIndex];
+			tv.selectSource(entry.source, { autoplay: true, itemIndex: entry.itemIndex });
+			return {
+				ready: true,
+				entryIndex,
+				title: entry.title,
+				startSeconds: entry.startSeconds,
+			};
+		})()` );
+		if ( tvState?.ready ) break;
+		await wait( 100 );
+
+	}
+	if ( ! tvState?.ready ) throw new Error( `Local video entry unavailable: ${ JSON.stringify( tvState ) }` );
+	const selectedStartSeconds = Number( tvState.startSeconds ) || 0;
+	for ( let attempt = 0; attempt < 160; attempt ++ ) {
+
+		tvState = await window.webContents.executeJavaScript( `(() => {
+			const tv = window.__anchorTv;
+			const video = tv?._playback;
+			const frame = tv?.iframe;
+			const quality = document.querySelector('.gm-bili-quality');
+			return {
+				platform: tv?._platform || '',
+				localPath: tv?.localPath || '',
+				loaded: Boolean(tv?._loaded),
+				width: Number(video?.width) || 0,
+				height: Number(video?.height) || 0,
+				currentTime: Number(video?.currentTime) || 0,
+				paused: Boolean(video?.paused),
+				muted: Boolean(video?.muted),
+				volume: Number(video?.volume) || 0,
+				mutedPreference: Boolean(tv?._mutedPreference),
+				volumePreference: Number(tv?._volumePreference),
+				frameSrc: frame?.getAttribute('src') || '',
+				qualityHidden: quality ? getComputedStyle(quality).display === 'none' : false,
+				qualityLabel: document.querySelector('.gm-bili-quality-current')?.textContent || '',
+				title: tv?.currentVideoTitle?.() || '',
+			};
+		})()` );
+		if ( tvState.platform === 'local'
+			&& tvState.localPath
+			&& tvState.loaded
+			&& tvState.width > 0
+			&& tvState.height > 0
+			&& ! tvState.paused
+			&& ! tvState.muted
+			&& tvState.volume > 0
+			&& tvState.currentTime >= selectedStartSeconds ) break;
+		await wait( 150 );
+
+	}
+	const selectedPath = tvState?.localPath || '';
+	if ( ! selectedPath
+		|| ! tvState.loaded
+		|| tvState.width <= 0
+		|| tvState.height <= 0
+		|| tvState.paused
+		|| tvState.muted
+		|| tvState.volume <= 0
+		|| ! tvState.frameSrc.includes( '/anchor-tv/local-player.html' )
+		|| ! tvState.qualityHidden ) {
+		throw new Error( `Local video did not become playable: ${ JSON.stringify( tvState ) }` );
+	}
+	const originalVolumePreference = await window.webContents.executeJavaScript(
+		'Number(window.__anchorTv?._volumePreference) || 1',
+	);
+	const builtInVolumeSetup = await window.webContents.executeJavaScript( `(async () => {
+		const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+		const tv = window.__anchorTv;
+		const item = tv.items[tv.itemIndex];
+		const originalItemVolumePercent = Number(item?.volumePercent) || 100;
+		if (item) item.volumePercent = 50;
+		tv.setVolumePercent(80);
+		tv._syncElectronConfig();
+		await wait(500);
+		return {
+			originalItemVolumePercent,
+			uiVolume: Number(tv._playback.volume),
+			effectiveVolume: Number(tv._playback.effectiveVolume),
+			volumePercent: Number(tv._playback.volumePercent),
+		};
+	})()` );
+	const builtInGuestVolume = Number( await videoGuest.executeJavaScript(
+		'document.querySelector("video")?.volume',
+	) );
+	await window.webContents.executeJavaScript( `(async () => {
+		const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+		const tv = window.__anchorTv;
+		const item = tv.items[tv.itemIndex];
+		if (item) item.volumePercent = ${ JSON.stringify( Number( builtInVolumeSetup.originalItemVolumePercent ) || 100 ) };
+		tv.setVolumePercent(${ JSON.stringify( Number( originalVolumePreference ) || 1 ) } * 100);
+		tv._syncElectronConfig();
+		await wait(500);
+		return true;
+	})()` );
+	if ( Math.abs( builtInVolumeSetup.uiVolume - 0.8 ) > 0.02
+		|| builtInVolumeSetup.volumePercent !== 50
+		|| Math.abs( builtInVolumeSetup.effectiveVolume - 0.4 ) > 0.02
+		|| Math.abs( builtInGuestVolume - 0.4 ) > 0.02 ) {
+		throw new Error( `Local built-in volume failed: ${ JSON.stringify( {
+			builtInVolumeSetup,
+			builtInGuestVolume,
+		} ) }` );
+	}
+	const emptyCurtainToggle = await window.webContents.executeJavaScript( `(() => {
+		const tv = window.__anchorTv;
+		const before = {
+			configured: tv.screen.dataset.curtainConfigured,
+			state: tv.screen.dataset.curtain,
+			clipPath: tv.iframe.style.clipPath,
+		};
+		tv.toggleCurtain();
+		const after = {
+			configured: tv.screen.dataset.curtainConfigured,
+			state: tv.screen.dataset.curtain,
+			clipPath: tv.iframe.style.clipPath,
+		};
+		return { before, after };
+	})()` );
+	if ( emptyCurtainToggle.before.configured !== '0'
+		|| emptyCurtainToggle.before.state !== '0'
+		|| emptyCurtainToggle.before.clipPath !== ''
+		|| emptyCurtainToggle.after.configured !== '0'
+		|| emptyCurtainToggle.after.state !== '0'
+		|| emptyCurtainToggle.after.clipPath !== '' ) {
+		throw new Error( `Unconfigured local curtain was not empty: ${ JSON.stringify( emptyCurtainToggle ) }` );
+	}
+	const timeBeforeShortcut = tvState.currentTime;
+	await videoGuest.executeJavaScript(
+		"document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))",
+	);
+	await wait( 80 );
+	await videoGuest.executeJavaScript( `document.dispatchEvent(new KeyboardEvent('keydown', {
+		code: 'ArrowRight',
+		key: 'ArrowRight',
+		bubbles: true,
+		cancelable: true,
+	}))` );
+	await wait( 400 );
+	const seekShortcutState = await window.webContents.executeJavaScript( `(() => {
+		const video = window.__anchorTv?._playback;
+		return {
+			currentTime: Number(video?.currentTime) || 0,
+			duration: Number(video?.duration) || 0,
+			paused: Boolean(video?.paused),
+			seekTarget: Number(window.__anchorTv?._seekTarget),
+			keyboardActive: Boolean(window.__anchorTv?._keyboardActive),
+		};
+	})()` );
+	await videoGuest.executeJavaScript( `document.dispatchEvent(new KeyboardEvent('keydown', {
+		code: 'ArrowDown',
+		key: 'ArrowDown',
+		bubbles: true,
+		cancelable: true,
+	}))` );
+	await wait( 300 );
+	const volumeFeedbackDown = await window.webContents.executeJavaScript( `(() => {
+		const tv = window.__anchorTv;
+		const popover = document.querySelector('.gm-bili-volume-popover');
+		const style = popover ? getComputedStyle(popover) : null;
+		return {
+			volume: Number(tv?._playback?.volume),
+			slider: document.querySelector('.gm-bili-volume-slider')?.value || '',
+			feedbackClass: Boolean(tv?.el.classList.contains('is-volume-feedback')),
+			visibility: style?.visibility || '',
+			opacity: Number(style?.opacity),
+			expanded: document.querySelector('.is-volume')?.getAttribute('aria-expanded'),
+		};
+	})()` );
+	await videoGuest.executeJavaScript( `document.dispatchEvent(new KeyboardEvent('keydown', {
+		code: 'ArrowUp',
+		key: 'ArrowUp',
+		bubbles: true,
+		cancelable: true,
+	}))` );
+	await wait( 300 );
+	const volumeFeedbackUp = await window.webContents.executeJavaScript( `(() => {
+		const tv = window.__anchorTv;
+		const popover = document.querySelector('.gm-bili-volume-popover');
+		const style = popover ? getComputedStyle(popover) : null;
+		return {
+			volume: Number(tv?._playback?.volume),
+			slider: document.querySelector('.gm-bili-volume-slider')?.value || '',
+			feedbackClass: Boolean(tv?.el.classList.contains('is-volume-feedback')),
+			visibility: style?.visibility || '',
+		};
+	})()` );
+	await wait( 1000 );
+	const volumeFeedbackHidden = await window.webContents.executeJavaScript( `(() => {
+		const tv = window.__anchorTv;
+		const popover = document.querySelector('.gm-bili-volume-popover');
+		return {
+			feedbackClass: tv?.el.classList.contains('is-volume-feedback'),
+			hidden: popover ? getComputedStyle(popover).visibility === 'hidden' : false,
+			expanded: document.querySelector('.is-volume')?.getAttribute('aria-expanded'),
+		};
+	})()` );
+	await videoGuest.executeJavaScript( `document.dispatchEvent(new KeyboardEvent('keydown', {
+		code: 'Space',
+		key: ' ',
+		bubbles: true,
+		cancelable: true,
+	}))` );
+	await wait( 350 );
+	const pausedByShortcut = await window.webContents.executeJavaScript(
+		'Boolean(window.__anchorTv?._playback?.paused)',
+	);
+	await videoGuest.executeJavaScript( `document.dispatchEvent(new KeyboardEvent('keydown', {
+		code: 'Space',
+		key: ' ',
+		bubbles: true,
+		cancelable: true,
+	}))` );
+	await wait( 350 );
+	const resumedByShortcut = ! await window.webContents.executeJavaScript(
+		'Boolean(window.__anchorTv?._playback?.paused)',
+	);
+	if ( seekShortcutState.currentTime < timeBeforeShortcut + 1
+		|| seekShortcutState.paused
+		|| Math.abs( volumeFeedbackDown.volume - 0.9 ) > 0.02
+		|| volumeFeedbackDown.slider !== '90'
+		|| ! volumeFeedbackDown.feedbackClass
+		|| volumeFeedbackDown.visibility !== 'visible'
+		|| volumeFeedbackDown.expanded !== 'true'
+		|| Math.abs( volumeFeedbackUp.volume - 1 ) > 0.02
+		|| volumeFeedbackUp.slider !== '100'
+		|| ! volumeFeedbackUp.feedbackClass
+		|| volumeFeedbackUp.visibility !== 'visible'
+		|| volumeFeedbackHidden.feedbackClass
+		|| volumeFeedbackHidden.expanded !== 'false'
+		|| ! pausedByShortcut
+		|| ! resumedByShortcut ) {
+		throw new Error( `Local video shortcuts failed: ${ JSON.stringify( {
+			timeBeforeShortcut,
+			seekShortcutState,
+			volumeFeedbackDown,
+			volumeFeedbackUp,
+			volumeFeedbackHidden,
+			pausedByShortcut,
+			resumedByShortcut,
+		} ) }` );
+	}
+	const transitionState = await window.webContents.executeJavaScript( `(() => {
+		const tv = window.__anchorTv;
+		tv.nextPage();
+		const style = getComputedStyle(tv.iframe);
+		return {
+			loaded: Boolean(tv._loaded),
+			switchingVisible: Boolean(tv.switching && !tv.switching.hidden
+				&& tv.switching.classList.contains('is-visible')),
+			switchingTitle: tv.switchingTitle?.textContent || '',
+			frameVisibility: style.visibility,
+			frameOpacity: Number(style.opacity),
+		};
+	})()` );
+	let nextState = null;
+	for ( let attempt = 0; attempt < 160; attempt ++ ) {
+
+		nextState = await window.webContents.executeJavaScript( `(() => {
+			const tv = window.__anchorTv;
+			const video = tv?._playback;
+			return {
+				platform: tv?._platform || '',
+				localPath: tv?.localPath || '',
+				loaded: Boolean(tv?._loaded),
+				width: Number(video?.width) || 0,
+				height: Number(video?.height) || 0,
+				currentTime: Number(video?.currentTime) || 0,
+				paused: Boolean(video?.paused),
+				title: tv?.currentVideoTitle?.() || '',
+				switchingHidden: Boolean(tv?.switching?.hidden),
+			};
+		})()` );
+		if ( nextState.platform === 'local'
+			&& nextState.localPath
+			&& nextState.localPath !== selectedPath
+			&& nextState.loaded
+			&& nextState.width > 0
+			&& nextState.height > 0
+			&& ! nextState.paused ) break;
+		await wait( 150 );
+
+	}
+	if ( nextState?.localPath === selectedPath
+		|| ! nextState?.loaded
+		|| nextState.width <= 0
+		|| ! nextState.switchingHidden ) {
+		throw new Error( `Local collection did not advance: ${ JSON.stringify( nextState ) }` );
+	}
+	if ( transitionState.loaded
+		|| ! transitionState.switchingVisible
+		|| ! transitionState.switchingTitle.includes( '第2集' )
+		|| transitionState.frameVisibility !== 'hidden' ) {
+		throw new Error( `Local transition revealed the next surface too early: ${ JSON.stringify( transitionState ) }` );
+	}
+	console.log( JSON.stringify( {
+		ok: true,
+		first: tvState,
+		emptyCurtainToggle,
+		shortcuts: {
+			timeBeforeShortcut,
+			seekShortcutState,
+			volumeFeedbackDown,
+			volumeFeedbackUp,
+			volumeFeedbackHidden,
+			pausedByShortcut,
+			resumedByShortcut,
+		},
+		transition: transitionState,
+		next: nextState,
+	} ) );
+	window.close();
+	setTimeout( () => app.exit( 0 ), 800 );
 
 }
 
@@ -849,6 +1050,7 @@ function registerInputLockShortcut() {
 
 function createMainWindow( rendererUrl ) {
 
+	rendererOrigin = new URL( rendererUrl ).origin;
 	const display = screen.getPrimaryDisplay();
 	const saved = anchorX === null || anchorY === null
 		? null : clampMiniPosition( { x: anchorX, y: anchorY } );
@@ -936,6 +1138,13 @@ function createMainWindow( rendererUrl ) {
 
 			try {
 
+				if ( localSmokeTest ) {
+
+					clearTimeout( timeout );
+					await runLocalVideoSmokeTest( window );
+					return;
+
+				}
 				let state = null;
 				for ( let attempt = 0; attempt < 80; attempt ++ ) {
 
@@ -1070,18 +1279,12 @@ function createMainWindow( rendererUrl ) {
 					const dragRegion = document.querySelector('.anchor-tv-drag-region');
 					const leftResize = document.querySelector('.anchor-tv-resize-handle.is-left');
 					const rightResize = document.querySelector('.anchor-tv-resize-handle.is-right');
-					const curtain = document.querySelector('.gm-bili-curtain');
-					const curtainHandle = document.querySelector('.gm-bili-curtain-handle');
-					const title = document.querySelector('.gm-bili-title');
 					const volumeSlider = document.querySelector('.gm-bili-volume-slider');
 					const volumeValue = document.querySelector('.gm-bili-volume-value');
 					const tvRect = tv.el.querySelector('.gm-bili-tv').getBoundingClientRect();
 					const dragRect = dragRegion?.getBoundingClientRect();
-					const curtainRect = curtain?.getBoundingClientRect();
 					const dragAlignsPlayerTop = Boolean( dragRect && Math.abs( dragRect.bottom - tvRect.top ) <= 1 );
 					const dragStyle = dragRegion ? getComputedStyle(dragRegion) : null;
-					const curtainStyle = curtain ? getComputedStyle(curtain) : null;
-					const titleStyle = title ? getComputedStyle(title) : null;
 					const leftResizeStyle = leftResize ? getComputedStyle(leftResize) : null;
 					const rightResizeStyle = rightResize ? getComputedStyle(rightResize) : null;
 					const tvStyle = getComputedStyle(tv.el.querySelector('.gm-bili-tv'));
@@ -1094,17 +1297,7 @@ function createMainWindow( rendererUrl ) {
 					const pausedAfterFirstDoubleClick = tv.playbackState.paused;
 					tv._handleElectronMessage({ type: 'player-toggle-playback' });
 					const pausedAfterSecondDoubleClick = tv.playbackState.paused;
-					tv.setCurtainHeight(0);
-					await new Promise(resolveWait => setTimeout(resolveWait, 20));
-					const topCurtainElement = document.elementFromPoint(tvRect.left + tvRect.width / 2, tvRect.top + 1);
-					const topCurtainCursor = topCurtainElement ? getComputedStyle(topCurtainElement).cursor : '';
-					const topCurtainBorderColor = topCurtainElement ? getComputedStyle(topCurtainElement).borderTopColor : '';
-					const topCurtainBorderWidth = topCurtainElement ? getComputedStyle(topCurtainElement).borderTopWidth : '';
-					const topCurtainTag = topCurtainElement?.tagName || '';
-					const topCurtainClass = String(topCurtainElement?.className || '');
 					const collapsedDragAppRegion = dragRegion ? getComputedStyle(dragRegion).getPropertyValue('-webkit-app-region').trim() : '';
-					tv.setCurtainHeight(9);
-					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const controls = document.querySelector('.gm-bili-controls');
 					if (controls) {
 						controls.style.opacity = '1';
@@ -1157,6 +1350,7 @@ function createMainWindow( rendererUrl ) {
 					const collectionTitleBefore = tv.currentVideoTitle();
 					const collectionGroupTitle = collectionButton?.querySelector('.anchor-tv-video-list-title')?.textContent || '';
 					const collectionItemTitle = collectionItem?.querySelector('.anchor-tv-video-list-title')?.textContent || '';
+					const collectionSourceTitle = collectionItem?.source?.title || '';
 					collectionButton?.click();
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const collectionExpanded = collectionButton?.getAttribute('aria-expanded') === 'true'
@@ -1167,10 +1361,42 @@ function createMainWindow( rendererUrl ) {
 					await new Promise(resolveWait => setTimeout(resolveWait, 80));
 					const collectionItemStartedPlayback = Boolean(menu?.hidden);
 					const collectionCompositeTitle = tv.currentVideoTitle();
-					const expectedCollectionTitle = collectionItemTitle.startsWith(collectionGroupTitle)
-						? collectionItemTitle
-						: collectionGroupTitle + collectionItemTitle;
+					const expectedCollectionTitle = collectionSourceTitle
+						? collectionItemTitle.startsWith(collectionSourceTitle)
+							? collectionItemTitle
+							: collectionSourceTitle + collectionItemTitle
+						: collectionItemTitle;
 					const collectionTitleCombined = collectionCompositeTitle === expectedCollectionTitle;
+					const collectionHeadingUsesItemTitles = collectionGroupTitle === '枪火、意外';
+					const curtainEntry = tv.playlist.find(entry => entry.title === '坠落');
+					curtainEntry && tv.selectSource(curtainEntry.source, {
+						autoplay: false,
+						itemIndex: curtainEntry.itemIndex,
+					});
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					tv._setKeyboardActive(true);
+					const configuredCurtain = {
+						platform: tv._platform,
+						top: Number(tv.screen.dataset.curtainTop),
+						bottom: Number(tv.screen.dataset.curtainBottom),
+						clipPath: tv.iframe.style.clipPath,
+						open: tv._curtainOpen,
+						handleAbsent: document.querySelector('.gm-bili-curtain-handle') === null,
+					};
+					dispatchKey({ code: 'KeyY', key: 'y', ctrlKey: true });
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					const curtainClosed = {
+						open: tv._curtainOpen,
+						state: tv.screen.dataset.curtain,
+						clipPath: tv.iframe.style.clipPath,
+					};
+					dispatchKey({ code: 'KeyY', key: 'y', ctrlKey: true });
+					await new Promise(resolveWait => setTimeout(resolveWait, 20));
+					const curtainReopened = {
+						open: tv._curtainOpen,
+						state: tv.screen.dataset.curtain,
+						clipPath: tv.iframe.style.clipPath,
+					};
 					picker?.click();
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					tv.screen.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
@@ -1196,7 +1422,9 @@ function createMainWindow( rendererUrl ) {
 					});
 					await new Promise(resolveWait => setTimeout(resolveWait, 20));
 					const cinematicQualityLabel = tv.qualityCurrent.textContent;
-					const cinematicQualitySelected = document.querySelector('[data-quality="80"]')?.classList.contains('is-current');
+					const cinematicQualitySelected = tv._platform === 'local'
+						? getComputedStyle(tv.qualityControl).display === 'none' && cinematicQualityLabel === '1080P'
+						: document.querySelector('[data-quality="80"]')?.classList.contains('is-current');
 					tv._handleElectronMessage({ type: 'context-menu', x: 300, y: 180 });
 					await new Promise(resolveWait => setTimeout(resolveWait, 30));
 					const contextMenu = document.querySelector('.anchor-tv-context-menu');
@@ -1236,16 +1464,8 @@ function createMainWindow( rendererUrl ) {
 						dragCursor: dragStyle?.cursor || '',
 						leftResizeCursor: leftResizeStyle?.cursor || '',
 						rightResizeCursor: rightResizeStyle?.cursor || '',
-						curtainRatio: curtainRect && tvRect.height ? curtainRect.height / tvRect.height * 100 : 0,
-						curtainHandle: Boolean(curtainHandle),
-						titleAboveCurtain: Number(titleStyle?.zIndex) > Number(curtainStyle?.zIndex),
 						mutedVolumeSlider,
 						mutedVolumeText,
-						topCurtainCursor,
-						topCurtainBorderColor,
-						topCurtainBorderWidth,
-						topCurtainTag,
-						topCurtainClass,
 						collapsedDragAppRegion,
 						filter: getComputedStyle(tv.el).filter,
 						tvBoxShadow: tvStyle.boxShadow,
@@ -1272,7 +1492,11 @@ function createMainWindow( rendererUrl ) {
 						collectionExpandDidNotPlay,
 						collectionItemStartedPlayback,
 						collectionTitleCombined,
+						collectionHeadingUsesItemTitles,
 						collectionCompositeTitle,
+						configuredCurtain,
+						curtainClosed,
+						curtainReopened,
 						listClosesOnTvClick,
 						listClosesOnPlayerClick,
 						cinematicQualityLabel,
@@ -1372,12 +1596,8 @@ function createMainWindow( rendererUrl ) {
 					&& expanded.dragAlignsPlayerTop && expanded.dragAppRegion === 'drag'
 					&& expanded.dragCursor === 'grab'
 					&& expanded.leftResizeCursor === 'ew-resize' && expanded.rightResizeCursor === 'ew-resize'
-					&& expanded.curtainRatio < 0.5 && expanded.curtainHandle
-					&& expanded.titleAboveCurtain
 					&& expanded.mutedVolumeSlider === '0' && expanded.mutedVolumeText === '0'
-					&& expanded.topCurtainCursor === 'ns-resize'
 					&& expanded.collapsedDragAppRegion === 'drag'
-					&& expanded.topCurtainBorderWidth === '0px'
 					&& expanded.filter === 'none' && expanded.tvBoxShadow === 'none'
 					&& expanded.expectedBorderRadius && expanded.glintBoxShadow === 'none'
 					&& expanded.tvBackgroundColor === 'rgba(0, 0, 0, 0)'
@@ -1391,6 +1611,20 @@ function createMainWindow( rendererUrl ) {
 					&& expanded.collectionExpanded && expanded.collectionExpandKeptListOpen
 					&& expanded.collectionExpandDidNotPlay && expanded.collectionItemStartedPlayback
 					&& expanded.collectionTitleCombined
+					&& expanded.collectionHeadingUsesItemTitles
+					&& expanded.configuredCurtain.platform === 'bilibili'
+					&& expanded.configuredCurtain.top === 9.1
+					&& expanded.configuredCurtain.bottom === 5.1
+					&& expanded.configuredCurtain.open === true
+					&& expanded.configuredCurtain.handleAbsent
+					&& expanded.configuredCurtain.clipPath.includes( '9.1%' )
+					&& expanded.configuredCurtain.clipPath.includes( '94.9%' )
+					&& expanded.curtainClosed.open === false
+					&& expanded.curtainClosed.state === '0'
+					&& expanded.curtainClosed.clipPath === ''
+					&& expanded.curtainReopened.open === true
+					&& expanded.curtainReopened.state === '1'
+					&& expanded.curtainReopened.clipPath.includes( '9.1%' )
 					&& expanded.listClosesOnTvClick && expanded.listClosesOnPlayerClick
 					&& expanded.cinematicQualityLabel === '1080P' && expanded.cinematicQualitySelected
 					&& inputLockShortcut && lockedByShortcutTarget && ! unlockedByShortcutTarget
@@ -1625,8 +1859,6 @@ function createDesktopShortcut( shortcutPath = join( app.getPath( 'desktop' ), '
 ipcMain.handle( 'tidewater-bilibili:login-status', () => hasBilibiliLogin() );
 ipcMain.handle( 'tidewater-bilibili:open-login', () => openBilibiliLogin() );
 ipcMain.handle( 'tidewater-bilibili:set-quality', ( _event, qn ) => setBilibiliQuality( Number( qn ) ) );
-ipcMain.handle( 'anchor-tv:youtube-quality-state', () => getYouTubeQualityState() );
-ipcMain.handle( 'anchor-tv:youtube-set-quality', ( _event, level ) => setYouTubeQuality( String( level || '' ) ) );
 ipcMain.handle( 'tidewater-bilibili:disable-danmaku', () => disableBilibiliDanmaku() );
 ipcMain.handle( 'tidewater-bilibili:set-muted', ( _event, muted ) => setBilibiliMuted( Boolean( muted ) ) );
 ipcMain.handle( 'tidewater-bilibili:set-volume', ( _event, volume ) => setBilibiliVolume( Number( volume ) ) );
@@ -1781,7 +2013,7 @@ if ( ! hasSingleInstanceLock ) {
 
 		app.setAppUserModelId( 'com.anchor.tv' );
 		configureBilibiliSession();
-		await configureYouTubeSession();
+		configureLocalSession();
 		await mkdir( app.getPath( 'userData' ), { recursive: true } );
 		const savedWindowPosition = await windowState.load();
 		if ( savedWindowPosition ) {

@@ -2,10 +2,34 @@ import { createServer } from 'node:http';
 
 const SOURCE_ID = 'anchor-tv';
 const FRESH_MS = 15000;
+const MAX_KEYWORDS = 12;
+const MAX_KEYWORD_LENGTH = 40;
 
 function finiteInteger( value, max ) {
 
 	return Number.isSafeInteger( value ) && value >= 0 && value <= max ? value : null;
+
+}
+
+function normalizeKeywords( value ) {
+
+	const parts = Array.isArray( value )
+		? value
+		: typeof value === 'string' ? value.split( /[,，;；\n]/ ) : [];
+	const seen = new Set();
+	const keywords = [];
+	for ( const part of parts ) {
+
+		const keyword = typeof part === 'string'
+			? part.replace( /[\u0000-\u001f\u007f]+/g, ' ' ).replace( /\s+/g, ' ' ).trim().slice( 0, MAX_KEYWORD_LENGTH )
+			: '';
+		if ( ! keyword || seen.has( keyword ) ) continue;
+		seen.add( keyword );
+		keywords.push( keyword );
+		if ( keywords.length >= MAX_KEYWORDS ) break;
+
+	}
+	return keywords;
 
 }
 
@@ -23,6 +47,7 @@ function normalizeVideo( value ) {
 		? null : finiteInteger( Number( value.durationSeconds ), 7 * 24 * 3600 );
 	return {
 		title,
+		keywords: normalizeKeywords( value.keywords ),
 		progressSeconds,
 		durationSeconds: duration,
 		playing: Boolean( value.playing ),
@@ -74,6 +99,7 @@ export class AnchorTvSnapshotServer {
 		const video = normalizeVideo( payload?.video );
 		const eventKey = JSON.stringify( {
 			title: video?.title || '',
+			keywords: video?.keywords || [],
 			mini: Boolean( payload?.mini ),
 			fullscreen: Boolean( payload?.fullscreen ),
 			playing: Boolean( video?.playing ),

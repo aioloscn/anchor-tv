@@ -792,7 +792,7 @@ body {
 	inset: 0;
 	overflow: hidden;
 	border-radius: inherit;
-	background: transparent;
+	background: #000;
 }
 
 .gm-bili-window:not(.is-loaded) .gm-bili-screen {
@@ -811,47 +811,6 @@ body {
 	position: absolute;
 	inset: 0;
 	border-radius: inherit;
-}
-
-.gm-bili-curtain {
-	position: absolute;
-	top: 0;
-	left: 0;
-	z-index: 19;
-	width: 100%;
-	height: var(--gm-bili-curtain-height, 0%);
-	min-height: 0;
-	max-height: 80%;
-	box-sizing: border-box;
-	background: #000;
-	pointer-events: none;
-}
-
-.gm-bili-curtain-handle {
-	position: absolute;
-	right: 0;
-	top: 100%;
-	left: 0;
-	z-index: 20;
-	height: calc(8 * var(--tw-u));
-	border-top: 0;
-	background: transparent;
-	cursor: ns-resize;
-	pointer-events: auto;
-	touch-action: none;
-	-webkit-app-region: no-drag;
-	transition: border-color var(--tw-fast), background var(--tw-fast);
-}
-
-.gm-bili-curtain-handle:hover,
-.gm-bili-window.is-curtain-dragging .gm-bili-curtain-handle {
-	background: transparent;
-}
-
-.gm-bili-window.is-curtain-dragging {
-	cursor: ns-resize;
-	-webkit-user-select: none;
-	user-select: none;
 }
 
 .gm-bili-controls {
@@ -887,7 +846,8 @@ body {
 	display: flex;
 }
 
-.gm-bili-window.is-electron .gm-bili-tv:hover .gm-bili-controls {
+.gm-bili-window.is-electron .gm-bili-tv:hover .gm-bili-controls,
+.gm-bili-window.is-volume-feedback .gm-bili-controls {
 	opacity: 1;
 	visibility: visible;
 	pointer-events: auto;
@@ -1042,7 +1002,8 @@ body {
 	transform: translateX(-50%);
 }
 
-.gm-bili-volume-control:hover .gm-bili-volume-popover {
+.gm-bili-volume-control:hover .gm-bili-volume-popover,
+.gm-bili-window.is-volume-feedback .gm-bili-volume-popover {
 	opacity: 1;
 	visibility: visible;
 	pointer-events: auto;
@@ -1258,6 +1219,10 @@ body {
 	flex: none;
 }
 
+.gm-bili-window.is-local .gm-bili-quality {
+	display: none;
+}
+
 .gm-bili-quality-button {
 	display: inline-flex;
 	align-items: center;
@@ -1439,12 +1404,56 @@ body {
 	border: 0;
 	background: #000;
 	opacity: 0;
+	visibility: hidden;
 	transition: opacity 240ms var(--tw-ease);
 }
 
 .gm-bili-window.is-loaded .gm-bili-frame {
 	opacity: 1;
+	visibility: visible;
 	background: transparent;
+}
+
+.gm-bili-switching {
+	position: absolute;
+	inset: 0;
+	z-index: 2;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: calc(1.5 * var(--tw-u));
+	padding: calc(7 * var(--tw-u));
+	box-sizing: border-box;
+	background: #000;
+	color: #fff;
+	text-align: center;
+	opacity: 0;
+	transition: opacity 180ms var(--tw-ease);
+	pointer-events: none;
+}
+
+.gm-bili-switching.is-visible {
+	opacity: 1;
+}
+
+.gm-bili-switching[hidden] {
+	display: none;
+}
+
+.gm-bili-switching span {
+	color: rgba(255, 255, 255, 0.58);
+	font: 500 calc(2.4 * var(--tw-u)) / 1.2 var(--tw-sans);
+	letter-spacing: 0.16em;
+}
+
+.gm-bili-switching strong {
+	width: 90%;
+	max-width: 90%;
+	overflow: hidden;
+	font: 600 calc(5 * var(--tw-u)) / 1.35 var(--tw-sans);
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .gm-bili-placeholder {
