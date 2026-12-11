@@ -1,9 +1,12 @@
 import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 
 const SOURCE_ID = 'anchor-tv';
 const FRESH_MS = 15000;
 const MAX_KEYWORDS = 12;
 const MAX_KEYWORD_LENGTH = 40;
+const CONTROL_PATH = '/api/tv/control';
+const MAX_CONTROL_BODY_BYTES = 16384;
 
 function finiteInteger( value, max ) {
 
@@ -55,13 +58,54 @@ function normalizeVideo( value ) {
 
 }
 
+function authorized( expected, actual ) {
+
+	if ( ! expected || typeof actual !== 'string' ) return false;
+	const left = Buffer.from( expected, 'utf8' );
+	const right = Buffer.from( actual, 'utf8' );
+	return left.length === right.length && timingSafeEqual( left, right );
+
+}
+
+async function readJsonBody( request ) {
+
+	const chunks = [];
+	let total = 0;
+	for await ( const chunk of request ) {
+
+		total += chunk.length;
+		if ( total > MAX_CONTROL_BODY_BYTES ) throw new Error( 'request-too-large' );
+		chunks.push( chunk );
+
+	}
+	if ( ! chunks.length ) throw new Error( 'empty-body' );
+	const parsed = JSON.parse( Buffer.concat( chunks ).toString( 'utf8' ) );
+	if ( ! parsed || typeof parsed !== 'object' || Array.isArray( parsed ) ) {
+
+		throw new Error( 'invalid-body' );
+
+	}
+	return parsed;
+
+}
+
 export class AnchorTvSnapshotServer {
 
-	constructor( { host = '127.0.0.1', port = 5193, sessionId, now = () => Date.now(), log = console } = {} ) {
+	constructor( {
+		host = '127.0.0.1',
+		port = 5193,
+		sessionId,
+		controlToken = '',
+		onCommand = null,
+		now = () => Date.now(),
+		log = console,
+	} = {} ) {
 
 		this.host = host;
 		this.port = port;
 		this.sessionId = String( sessionId || '' );
+		this.controlToken = String( controlToken || '' );
+		this.onCommand = typeof onCommand === 'function' ? onCommand : null;
 		this.now = now;
 		this.log = log;
 		this.server = null;
@@ -75,7 +119,11 @@ export class AnchorTvSnapshotServer {
 	async start() {
 
 		if ( this.server ) return this.url;
-		this.server = createServer( ( request, response ) => this._handle( request, response ) );
+		this.server = createServer( ( request, response ) => {
+
+			void this._handle( request, response );
+
+		} );
 		await new Promise( ( resolve, reject ) => {
 
 			this.server.once( 'error', reject );
@@ -158,7 +206,7 @@ export class AnchorTvSnapshotServer {
 
 	}
 
-	_handle( request, response ) {
+	async _handle( request, response ) {
 
 		let url;
 		try {
@@ -168,6 +216,42 @@ export class AnchorTvSnapshotServer {
 		} catch {
 
 			this._reply( response, 400, { error: 'invalid-url' } );
+			return;
+
+		}
+		if ( request.method === 'POST' && url.pathname === CONTROL_PATH ) {
+
+			if ( ! authorized( this.controlToken,
+				request.headers[ 'x-anchor-control-token' ] ) ) {
+
+				this._reply( response, 401, { ok: false, error: 'unauthorized' } );
+				return;
+
+			}
+			if ( ! this.onCommand ) {
+
+				this._reply( response, 503, { ok: false, error: 'control-unavailable' } );
+				return;
+
+			}
+			try {
+
+				const command = await readJsonBody( request );
+				const result = await this.onCommand( command );
+				this._reply( response, result?.ok === false ? 409 : 200,
+					result && typeof result === 'object' ? result : {
+						ok: false,
+						error: 'invalid-control-result',
+					} );
+
+			} catch ( error ) {
+
+				this._reply( response, 400, {
+					ok: false,
+					error: error?.message || 'invalid-command',
+				} );
+
+			}
 			return;
 
 		}

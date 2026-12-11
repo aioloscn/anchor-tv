@@ -19,6 +19,7 @@ import {
 	curtainHasMasks,
 	effectiveVideoVolume,
 	groupBilibiliVideoPlaylist,
+	resolvePlaylistQuery,
 	videoSourceKey,
 } from '../src/ui/BilibiliWindow.js';
 
@@ -55,6 +56,40 @@ assert.equal( bilibiliVideoDisplayTitle( '行尸走肉', 'S1E1' ), '行尸走肉
 	'collection and item titles are concatenated for the player label' );
 assert.equal( bilibiliVideoDisplayTitle( '少年包青天', '第1集' ), '少年包青天第1集',
 	'collection title and localized episode title are concatenated for the player label' );
+const controlPlaylist = [
+	{
+		title: '树大招风',
+		keywords: [ '港片' ],
+		source: { title: '树大招风', grouped: false },
+	},
+	{
+		title: '修复版',
+		keywords: [],
+		source: { title: '树大招风', grouped: true },
+	},
+	{
+		title: '跟踪',
+		keywords: [ '杜琪峰' ],
+		source: { title: '跟踪', grouped: false },
+	},
+];
+assert.equal( resolvePlaylistQuery( controlPlaylist, '跟踪' ).index, 2 );
+assert.equal( resolvePlaylistQuery( controlPlaylist, '杜琪峰' ).index, 2 );
+assert.equal( resolvePlaylistQuery( controlPlaylist, '修复版' ).index, 1 );
+assert.deepEqual(
+	resolvePlaylistQuery( controlPlaylist, '树大招风' ).candidates.map( entry => entry.title ),
+	[ '树大招风' ],
+	'one exact title outranks a grouped title that only contains the same words',
+);
+assert.equal( resolvePlaylistQuery( controlPlaylist, '不存在的电影' ).status, 'NOT_FOUND' );
+assert.equal( resolvePlaylistQuery( [
+	...controlPlaylist,
+	{
+		title: '跟踪',
+		keywords: [],
+		source: { title: '另一个来源', grouped: false },
+	},
+], '跟踪' ).status, 'AMBIGUOUS' );
 const untitledCatalog = normalizeBilibiliConfig( {
 	version: 1,
 	sources: [
@@ -279,6 +314,53 @@ try {
 } finally {
 
 	await server.close();
+
+}
+
+const controlCommands = [];
+const controlServer = new AnchorTvSnapshotServer( {
+	port: 0,
+	sessionId: 'tv-control-session',
+	controlToken: 'tv-token',
+	onCommand: async command => {
+
+		controlCommands.push( command );
+		return {
+			ok: command.action === 'NEXT',
+			status: command.action === 'NEXT' ? 'APPLIED' : 'REJECTED',
+			action: command.action,
+		};
+
+	},
+} );
+await controlServer.start();
+try {
+
+	const unauthorized = await fetch( `${ controlServer.url }/api/tv/control`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify( { action: 'NEXT' } ),
+	} );
+	assert.equal( unauthorized.status, 401 );
+	const response = await fetch( `${ controlServer.url }/api/tv/control`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			'X-Anchor-Control-Token': 'tv-token',
+		},
+		body: JSON.stringify( { action: 'NEXT', requestId: 'speech-1' } ),
+	} );
+	assert.equal( response.status, 200 );
+	assert.deepEqual( await response.json(), {
+		ok: true,
+		status: 'APPLIED',
+		action: 'NEXT',
+	} );
+	assert.deepEqual( controlCommands, [ { action: 'NEXT', requestId: 'speech-1' } ] );
+
+} finally {
+
+	await controlServer.close();
 
 }
 

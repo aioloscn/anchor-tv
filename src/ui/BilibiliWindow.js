@@ -621,6 +621,63 @@ export function bilibiliVideoDisplayTitle( sourceTitle, itemTitle ) {
 
 }
 
+function normalizedControlQuery( value ) {
+
+	return String( value || '' )
+		.normalize( 'NFKC' )
+		.toLocaleLowerCase( 'zh-CN' )
+		.replace( /[\s\p{P}\p{S}]+/gu, '' );
+
+}
+
+function playlistEntryDisplayTitle( entry ) {
+
+	const title = normalizeBilibiliVideoTitle( entry?.title );
+	return entry?.source?.grouped
+		? bilibiliVideoDisplayTitle( entry.source.title, title )
+		: title;
+
+}
+
+export function resolvePlaylistQuery( playlist, query ) {
+
+	const normalizedQuery = normalizedControlQuery( query );
+	const entries = Array.isArray( playlist ) ? playlist : [];
+	if ( ! normalizedQuery ) return { status: 'NOT_FOUND', index: -1, candidates: [] };
+	const scored = entries.map( ( entry, index ) => {
+
+		const title = normalizedControlQuery( playlistEntryDisplayTitle( entry ) );
+		const itemTitle = normalizedControlQuery( entry?.title );
+		const sourceTitle = normalizedControlQuery( entry?.source?.title );
+		const keywords = ( Array.isArray( entry?.keywords ) ? entry.keywords : [] )
+			.map( normalizedControlQuery )
+			.filter( Boolean );
+		let score = 0;
+		if ( title === normalizedQuery || itemTitle === normalizedQuery ) score = 100;
+		else if ( keywords.includes( normalizedQuery ) ) score = 85;
+		else if ( title.startsWith( normalizedQuery ) || itemTitle.startsWith( normalizedQuery ) ) score = 80;
+		else if ( title.includes( normalizedQuery ) || itemTitle.includes( normalizedQuery ) ) score = 70;
+		else if ( normalizedQuery.includes( title ) && title ) score = 65;
+		else if ( sourceTitle === normalizedQuery ) score = 60;
+		else if ( keywords.some( keyword => keyword.includes( normalizedQuery )
+			|| normalizedQuery.includes( keyword ) ) ) score = 55;
+		return {
+			index,
+			title: playlistEntryDisplayTitle( entry ),
+			score,
+		};
+
+	} ).filter( entry => entry.score > 0 );
+	if ( ! scored.length ) return { status: 'NOT_FOUND', index: -1, candidates: [] };
+	const bestScore = Math.max( ...scored.map( entry => entry.score ) );
+	const best = scored.filter( entry => entry.score === bestScore );
+	const candidates = best.slice( 0, 5 ).map( ( { index, title } ) => ( { index, title } ) );
+	return best.length === 1
+		? { status: 'UNIQUE', index: best[ 0 ].index, candidates }
+		: { status: 'AMBIGUOUS', index: -1, candidates };
+
+}
+
 export function bilibiliCollectionTitle( entries = [] ) {
 
 	const titles = entries
@@ -1355,6 +1412,115 @@ export class BilibiliWindow {
 		const current = Math.round( this._playback.volume * 100 );
 		this.setVolumePercent( current + Number( delta || 0 ) );
 		this.showVolumeFeedback( VOLUME_FEEDBACK_MS );
+
+	}
+
+	controlSnapshot() {
+
+		return {
+			attached: Boolean( this._frameReady && Number( this._playback.width ) > 0 ),
+			title: this.currentVideoTitle(),
+			playing: ! this._playback.paused,
+			paused: Boolean( this._playback.paused ),
+			volumePercent: Math.round(
+				Math.max( 0, Math.min( 1, Number( this._playback.volume ) || 0 ) ) * 100,
+			),
+		};
+
+	}
+
+	mediaControl( action, options = {} ) {
+
+		const normalizedAction = String( action || '' ).trim().toUpperCase();
+		if ( normalizedAction === 'PAUSE' || normalizedAction === 'RESUME' ) {
+
+			const paused = normalizedAction === 'PAUSE';
+			if ( ! paused && this._mini ) {
+
+				this.expandFromMini( { load: true, autoplay: true } );
+
+			} else if ( Boolean( this._playback.paused ) !== paused ) {
+
+				this.togglePlayback();
+
+			}
+			return { status: 'APPLIED', action: normalizedAction, ...this.controlSnapshot() };
+
+		}
+		if ( normalizedAction === 'SET_VOLUME' ) {
+
+			const percent = Math.max( 0, Math.min( 100, Number( options.volumePercent ) || 0 ) );
+			this.setVolumePercent( percent );
+			return { status: 'APPLIED', action: normalizedAction, ...this.controlSnapshot() };
+
+		}
+		if ( normalizedAction === 'ADJUST_VOLUME' ) {
+
+			const current = Math.round(
+				Math.max( 0, Math.min( 1, Number( this._playback.volume ) || 0 ) ) * 100,
+			);
+			const delta = Math.max( -100, Math.min( 100, Number( options.deltaPercent ) || 0 ) );
+			const percent = Math.max( 0, Math.min( 100, current + delta ) );
+			this.setVolumePercent( percent );
+			return { status: 'APPLIED', action: normalizedAction, ...this.controlSnapshot() };
+
+		}
+		if ( normalizedAction === 'NEXT' || normalizedAction === 'PREVIOUS' ) {
+
+			if ( this.playlist.length <= 1 ) {
+
+				return {
+					status: 'UNAVAILABLE',
+					action: normalizedAction,
+					message: '当前没有上一集或下一集',
+					...this.controlSnapshot(),
+				};
+
+			}
+			const changed = this._movePlaylist( normalizedAction === 'NEXT' ? 1 : - 1 );
+			return {
+				status: changed ? 'ACCEPTED' : 'UNAVAILABLE',
+				action: normalizedAction,
+				message: changed ? '切换已发出，等待播放器确认' : '播放列表没有完成切换',
+				...this.controlSnapshot(),
+			};
+
+		}
+		if ( normalizedAction === 'PLAY_TITLE' ) {
+
+			const query = String( options.query || '' ).trim();
+			const resolved = resolvePlaylistQuery( this.playlist, query );
+			if ( resolved.status !== 'UNIQUE' ) {
+
+				return {
+					status: resolved.status,
+					action: normalizedAction,
+					message: resolved.status === 'AMBIGUOUS'
+						? '片名匹配到多个条目' : '播放目录中没有匹配的片名',
+					candidates: resolved.candidates,
+					...this.controlSnapshot(),
+				};
+
+			}
+			const entry = this.playlist[ resolved.index ];
+			this.selectSource( entry.source, {
+				autoplay: true,
+				itemIndex: entry.itemIndex,
+			} );
+			return {
+				status: 'ACCEPTED',
+				action: normalizedAction,
+				message: '播放请求已发出，等待播放器确认',
+				...this.controlSnapshot(),
+			};
+
+		}
+		return {
+			status: 'REJECTED',
+			action: normalizedAction,
+			message: '不支持的播放器动作',
+			...this.controlSnapshot(),
+		};
 
 	}
 

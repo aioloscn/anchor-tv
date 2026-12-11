@@ -1,6 +1,6 @@
 import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron';
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +21,9 @@ const BILIBILI_PARTITION = 'persist:tidewater-bilibili';
 const LOCAL_PARTITION = 'persist:anchor-tv-local';
 const TV_UI_PORT = Number( process.env.ANCHOR_TV_RENDERER_PORT ) || 5192;
 const TV_API_PORT = Number( process.env.ANCHOR_TV_API_PORT ) || 5193;
+const controlDiscoveryFile = process.env.ANCHOR_TV_CONTROL_DISCOVERY_FILE?.trim()
+	|| join( app.getPath( 'temp' ), 'anchor-tv', 'control.json' );
+const mediaControlToken = randomUUID();
 const MINI_SIZE = 55;
 const WIDTH_RATIOS = [ 0.34, 0.44, 0.56, 0.72, 0.9 ];
 const production = app.isPackaged || process.argv.includes( '--production' );
@@ -41,6 +44,7 @@ let mainWindow = null;
 let loginWindow = null;
 let rendererServer = null;
 let snapshotServer = null;
+let snapshotSessionId = '';
 let adapterHost = null;
 let tray = null;
 let trayMenu = null;
@@ -404,6 +408,126 @@ async function setBilibiliVolume( volume ) {
 			muted: typeof player.getMuted === 'function' ? Boolean( player.getMuted() ) : false
 		};
 	})()` );
+
+}
+
+async function executeAnchorTvMediaCommand( input ) {
+
+	if ( ! mainWindow || mainWindow.isDestroyed() ) {
+
+		return {
+			ok: false,
+			status: 'UNAVAILABLE',
+			error: 'Anchor TV window is unavailable',
+		};
+
+	}
+	const action = String( input?.action || '' ).trim().toUpperCase();
+	const supported = new Set( [
+		'PAUSE',
+		'RESUME',
+		'NEXT',
+		'PREVIOUS',
+		'SET_VOLUME',
+		'ADJUST_VOLUME',
+		'PLAY_TITLE',
+	] );
+	if ( ! supported.has( action ) ) {
+
+		return {
+			ok: false,
+			status: 'REJECTED',
+			error: 'Unsupported media action',
+		};
+
+	}
+	const options = {
+		volumePercent: Number( input?.volumePercent ),
+		deltaPercent: Number( input?.deltaPercent ),
+		query: String( input?.query || '' ).trim().slice( 0, 200 ),
+	};
+	const script = `(async () => {
+		const wait = (milliseconds) => new Promise((resolveWait) => setTimeout(resolveWait, milliseconds));
+		const tv = window.__anchorTv;
+		if (!tv || typeof tv.mediaControl !== 'function') {
+			return { status: 'UNAVAILABLE', message: '播放器尚未就绪' };
+		}
+		const result = tv.mediaControl(${ JSON.stringify( action ) }, ${ JSON.stringify( options ) });
+		if (['PAUSE', 'RESUME'].includes(${ JSON.stringify( action ) })) {
+			const expectedPaused = ${ JSON.stringify( action === 'PAUSE' ) };
+			for (let attempt = 0; attempt < 20; attempt++) {
+				const current = tv.controlSnapshot?.() || {};
+				if (current.attached === true && Boolean(current.paused) === expectedPaused) break;
+				await wait(125);
+			}
+		}
+		const playback = tv.controlSnapshot?.() || null;
+		const confirmed = ${ JSON.stringify( action === 'PAUSE' ) }
+			? playback?.attached === true && playback?.paused === true
+			: ${ JSON.stringify( action === 'RESUME' ) }
+				? playback?.attached === true && playback?.paused === false
+				: result.status === 'APPLIED';
+		return {
+			...result,
+			status: result.status === 'APPLIED' && !confirmed ? 'ACCEPTED' : result.status,
+			confirmed,
+			playback,
+		};
+	})()`;
+	try {
+
+		const result = await mainWindow.webContents.executeJavaScript( script );
+		return {
+			ok: result?.status === 'APPLIED',
+			status: String( result?.status || 'FAILED' ).slice( 0, 40 ),
+			action,
+			message: String( result?.message || '' ).slice( 0, 300 ),
+			confirmed: result?.confirmed === true,
+			playback: result?.playback || null,
+			candidates: Array.isArray( result?.candidates )
+				? result.candidates.slice( 0, 5 ) : [],
+			requestId: String( input?.requestId || '' ).trim().slice( 0, 160 ),
+		};
+
+	} catch ( error ) {
+
+		return {
+			ok: false,
+			status: 'FAILED',
+			action,
+			error: String( error?.message || error ).slice( 0, 300 ),
+			requestId: String( input?.requestId || '' ).trim().slice( 0, 160 ),
+		};
+
+	}
+
+}
+
+async function publishControlDiscovery() {
+
+	const controlUrl = `${ snapshotServer.url }/api/tv/control`;
+	await mkdir( dirname( controlDiscoveryFile ), { recursive: true } );
+	await writeFile( controlDiscoveryFile, `${ JSON.stringify( {
+		schemaVersion: 1,
+		sourceId: 'anchor-tv',
+		sessionId: snapshotSessionId,
+		pid: process.pid,
+		controlUrl,
+		controlToken: mediaControlToken,
+		createdAtMs: Date.now(),
+	}, null, 2 ) }\n` );
+
+}
+
+async function removeControlDiscovery() {
+
+	try {
+
+		const current = JSON.parse( await readFile( controlDiscoveryFile, 'utf8' ) );
+		if ( current?.sourceId !== 'anchor-tv' || current?.sessionId !== snapshotSessionId ) return;
+		await unlink( controlDiscoveryFile );
+
+	} catch {}
 
 }
 
@@ -1569,6 +1693,67 @@ function createMainWindow( rendererUrl ) {
 						classRemoved: Boolean(root && !root.classList.contains('is-input-locked')),
 					};
 				})()` );
+				const mediaControlBefore = await window.webContents.executeJavaScript(
+					'Number(window.__anchorTv?.controlSnapshot?.().volumePercent) || 0',
+				);
+				const mediaControlDelta = mediaControlBefore >= 5 ? - 5 : 5;
+				const mediaControlResponse = await fetch( `${ snapshotServer.url }/api/tv/control`, {
+					method: 'POST',
+					headers: {
+						'Content-Type': 'application/json',
+						'X-Anchor-Control-Token': mediaControlToken,
+					},
+					body: JSON.stringify( {
+						requestId: 'tv-smoke-control',
+						action: 'ADJUST_VOLUME',
+						deltaPercent: mediaControlDelta,
+					} ),
+				} );
+				const mediaControlResult = await mediaControlResponse.json();
+				const pauseControlResponse = await fetch( `${ snapshotServer.url }/api/tv/control`, {
+					method: 'POST',
+					headers: {
+						'Content-Type': 'application/json',
+						'X-Anchor-Control-Token': mediaControlToken,
+					},
+					body: JSON.stringify( {
+						requestId: 'tv-smoke-pause',
+						action: 'PAUSE',
+					} ),
+				} );
+				const pauseControlResult = await pauseControlResponse.json();
+				const resumeControlResponse = await fetch( `${ snapshotServer.url }/api/tv/control`, {
+					method: 'POST',
+					headers: {
+						'Content-Type': 'application/json',
+						'X-Anchor-Control-Token': mediaControlToken,
+					},
+					body: JSON.stringify( {
+						requestId: 'tv-smoke-resume',
+						action: 'RESUME',
+					} ),
+				} );
+				const resumeControlResult = await resumeControlResponse.json();
+				await fetch( `${ snapshotServer.url }/api/tv/control`, {
+					method: 'POST',
+					headers: {
+						'Content-Type': 'application/json',
+						'X-Anchor-Control-Token': mediaControlToken,
+					},
+					body: JSON.stringify( {
+						requestId: 'tv-smoke-restore',
+						action: 'SET_VOLUME',
+						volumePercent: mediaControlBefore,
+					} ),
+				} );
+				const mediaControlSmoke = {
+					responseOk: mediaControlResponse.ok,
+					status: mediaControlResult.status,
+					pauseStatus: pauseControlResult.status,
+					resumeStatus: resumeControlResult.status,
+					before: mediaControlBefore,
+					after: Number( mediaControlResult.playback?.volumePercent ),
+				};
 				const response = await fetch( `${ snapshotServer.url }/api/tv/health` );
 				const health = await response.json();
 				const trayExit = trayMenu?.getMenuItemById( 'quit-anchor-tv' );
@@ -1577,6 +1762,11 @@ function createMainWindow( rendererUrl ) {
 				const pauseAdapterLabels = pauseMenu?.submenu?.items.map( item => item.label ) || [];
 				const inputLockMenuType = trayMenu?.getMenuItemById( 'toggle-input-lock' )?.type;
 				const passed = state?.ready && state.mini && state.webview && health.ok
+					&& mediaControlSmoke.responseOk && mediaControlSmoke.status === 'APPLIED'
+					&& mediaControlSmoke.pauseStatus === 'APPLIED'
+					&& mediaControlSmoke.resumeStatus === 'APPLIED'
+					&& Math.abs( mediaControlSmoke.after
+						- Math.max( 0, Math.min( 100, mediaControlSmoke.before + mediaControlDelta ) ) ) < 0.01
 					&& state.width === 55 && state.height === 55
 					&& state.logoWidth > 50 && state.logoHeight > 50
 					&& state.logoTransform === 'none'
@@ -1654,6 +1844,7 @@ function createMainWindow( rendererUrl ) {
 					state,
 					expanded,
 					health,
+					mediaControlSmoke,
 					inputLock: {
 						shortcut: inputLockShortcut,
 						locked: inputLockedView,
@@ -1808,6 +1999,8 @@ async function quitAnchorTv() {
 
 		}
 		snapshotServer = null;
+		await removeControlDiscovery();
+		snapshotSessionId = '';
 		try {
 
 			await rendererServer?.close?.();
@@ -2030,9 +2223,12 @@ if ( ! hasSingleInstanceLock ) {
 			settingsFile: join( app.getPath( 'userData' ), 'anchor-tv-adapters.json' ),
 		} );
 		await adapterHost.load();
+		snapshotSessionId = randomUUID();
 		snapshotServer = new AnchorTvSnapshotServer( {
 			port: TV_API_PORT,
-			sessionId: randomUUID(),
+			sessionId: snapshotSessionId,
+			controlToken: mediaControlToken,
+			onCommand: executeAnchorTvMediaCommand,
 		} );
 		try {
 
@@ -2040,9 +2236,24 @@ if ( ! hasSingleInstanceLock ) {
 
 		} catch ( error ) {
 
+			await snapshotServer?.close().catch( () => {} );
 			snapshotServer = null;
+			snapshotSessionId = '';
 			if ( smokeTest ) throw error;
 			console.warn( `Anchor TV snapshot API unavailable: ${ error.message }` );
+
+		}
+		if ( snapshotServer ) {
+
+			try {
+
+				await publishControlDiscovery();
+
+			} catch ( error ) {
+
+				console.warn( `Anchor TV control discovery unavailable: ${ error.message }` );
+
+			}
 
 		}
 		const rendererUrl = await ensureRenderer();

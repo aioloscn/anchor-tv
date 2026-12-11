@@ -46,6 +46,12 @@ GET http://127.0.0.1:5193/api/tv/events
 `video=null`。快照带 `sessionId/revision/observedAtMs/freshUntilMs`，后端不保留过期视频。
 当前视频的 `keywords` 会随快照一起提供给 AI。
 
+Anchor TV 还会把本机控制地址和每次进程启动随机生成的令牌写入
+`%TEMP%/anchor-tv/control.json`。AI 后端只可通过该地址发送固定动作：
+`PAUSE`、`RESUME`、`NEXT`、`PREVIOUS`、`SET_VOLUME`、`ADJUST_VOLUME` 和
+`PLAY_TITLE`。位置或候选片名无法确定时不会猜测执行。可用
+`ANCHOR_TV_CONTROL_DISCOVERY_FILE` 覆盖发现文件位置。
+
 ## 配置和适配器
 
 - `config/bilibili-videos.json`：视频目录唯一来源，支持保存后热更新。
